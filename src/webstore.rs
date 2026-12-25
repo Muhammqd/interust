@@ -42,10 +42,11 @@ pub fn parse_id(input: &str) -> Option<String> {
 
 pub fn download(id: &str, chromium_version: &str) -> Result<Vec<u8>, String> {
     let url = format!(
-        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion={chromium_version}&acceptformat=crx2,crx3&x=id%3D{id}%26uc"
+        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion={chromium_version}&acceptformat=crx3&x=id%3D{id}%26uc"
     );
     let res = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(90))
+        .https_only(true)
         .build()
         .get(&url)
         .call()
@@ -107,46 +108,57 @@ fn fields(b: &[u8]) -> Vec<(u64, &[u8])> {
     out
 }
 
-fn id_of_key(key: &[u8]) -> String {
-    Sha256::digest(key)[..16]
-        .iter()
+/// 16 bytes the way extension IDs are written.
+fn letters(b: &[u8]) -> String {
+    b.iter()
         .flat_map(|b| [b >> 4, b & 15])
         .map(|n| (b'a' + n) as char)
         .collect()
 }
 
-/// Returns (public key matching `id`, zip bytes).
+/// Returns (public key matching `id`, zip bytes), but only when the package was really signed with
+/// that key: the ID is made from the key, so nobody but the extension's own developer can make a
+/// package that passes, wherever it came from.
 fn split_crx<'a>(crx: &'a [u8], id: &str) -> Result<(&'a [u8], &'a [u8]), String> {
+    use aws_lc_rs::signature::{VerificationAlgorithm, ECDSA_P256_SHA256_ASN1, RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY};
     let bad = || "The downloaded file is not a valid extension package.".to_string();
-    if crx.get(..4) != Some(b"Cr24".as_slice()) {
+    if crx.get(..4) != Some(b"Cr24".as_slice()) || u32_at(crx, 4) != Some(3) {
         return Err(bad());
     }
-    let (keys, zip_at): (Vec<&[u8]>, usize) = match u32_at(crx, 4).ok_or_else(bad)? {
-        2 => {
-            let pk = u32_at(crx, 8).ok_or_else(bad)?;
-            let sig = u32_at(crx, 12).ok_or_else(bad)?;
-            let key = crx.get(16..16usize.saturating_add(pk)).ok_or_else(bad)?;
-            (vec![key], 16usize.saturating_add(pk).saturating_add(sig))
+    let end = 12usize.saturating_add(u32_at(crx, 8).ok_or_else(bad)?);
+    let header = fields(crx.get(12..end).ok_or_else(bad)?);
+    let zip = crx.get(end..).ok_or_else(bad)?;
+    let one = |l: &[(u64, &'a [u8])], n: u64| l.iter().find(|x| x.0 == n).map(|x| x.1);
+    let data = one(&header, 10000).ok_or_else(bad)?;
+    // the part that is signed says which extension this is
+    let named = one(&fields(data), 1).ok_or_else(bad)?;
+    let wrong = || "The package does not match the requested extension ID.".to_string();
+    if letters(named) != id {
+        return Err(wrong());
+    }
+    let mut signed = b"CRX3 SignedData\0".to_vec();
+    signed.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    signed.extend_from_slice(data);
+    signed.extend_from_slice(zip);
+    let mut found = false;
+    for (kind, proof) in &header {
+        // (developers' older keys have 1024 bits; Chrome takes them too)
+        let how: &dyn VerificationAlgorithm = match kind {
+            2 => &RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
+            3 => &ECDSA_P256_SHA256_ASN1,
+            _ => continue,
+        };
+        let proof = fields(proof);
+        let (Some(key), Some(sig)) = (one(&proof, 1), one(&proof, 2)) else { continue };
+        if letters(&Sha256::digest(key)[..16]) != id {
+            continue;
         }
-        3 => {
-            let len = u32_at(crx, 8).ok_or_else(bad)?;
-            let end = 12usize.saturating_add(len);
-            let header = crx.get(12..end).ok_or_else(bad)?;
-            let keys = fields(header)
-                .into_iter()
-                .filter(|(n, _)| *n == 2 || *n == 3) // RSA and ECDSA proofs
-                .filter_map(|(_, proof)| fields(proof).into_iter().find(|(n, _)| *n == 1).map(|(_, k)| k))
-                .collect();
-            (keys, end)
+        found = true;
+        if aws_lc_rs::signature::UnparsedPublicKey::new(how, key).verify(&signed, sig).is_ok() {
+            return Ok((key, zip));
         }
-        _ => return Err(bad()),
-    };
-    let key = keys
-        .into_iter()
-        .find(|k| id_of_key(k) == id)
-        .ok_or_else(|| "The package does not match the requested extension ID.".to_string())?;
-    let zip = crx.get(zip_at..).ok_or_else(bad)?;
-    Ok((key, zip))
+    }
+    Err(if found { "The package was changed after its developer signed it, so it was not installed.".into() } else { wrong() })
 }
 
 pub fn base64(data: &[u8]) -> String {
@@ -165,6 +177,13 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+fn plain_name(n: &str) -> bool {
+    let stem = n.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let device = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+        || stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|c: char| c.is_ascii_digit());
+    !(device || n.ends_with(['.', ' ']) || n.contains(['<', '>', ':', '"', '|', '?', '*', '\\']) || n.chars().any(char::is_control))
+}
+
 fn unzip(zip: &[u8], dir: &Path) -> Result<(), String> {
     let e = |x: &dyn std::fmt::Display| format!("Could not unpack the extension: {x}");
     let mut z = zip::ZipArchive::new(Cursor::new(zip)).map_err(|x| e(&x))?;
@@ -176,6 +195,10 @@ fn unzip(zip: &[u8], dir: &Path) -> Result<(), String> {
         // Chromium refuses unpacked extensions containing the store's "_metadata" folder.
         if rel.starts_with("_metadata") {
             continue;
+        }
+        // names that mean something else to Windows: a second stream of a file, or a device
+        if rel.components().any(|c| !plain_name(&c.as_os_str().to_string_lossy())) {
+            return Err(e(&"unsafe file name"));
         }
         let out = dir.join(rel);
         if f.is_dir() {
@@ -234,6 +257,42 @@ fn access_list(m: &Value) -> Vec<String> {
         add(&cs["matches"]);
     }
     out
+}
+
+/// What the question before installing says. The text comes from the extension, so it must not be
+/// able to look like the question itself, and what matters most stands first and is never cut off.
+pub fn question(p: &Package) -> String {
+    let line = |s: &str, n: usize| -> String {
+        let one = s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
+        let hidden = |c: &char| !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        one.chars().filter(hidden).take(n).collect()
+    };
+    let every = |a: &str| a == "<all_urls>" || ["*://*/", "http://*/", "https://*/"].iter().any(|x| a.starts_with(x));
+    let mut say = Vec::new();
+    if p.access.iter().any(|a| every(a)) {
+        say.push("Read and change everything on every website you visit, passwords too".to_string());
+    }
+    let strong = [
+        ("nativeMessaging", "Talk to other programs on this computer"),
+        ("debugger", "Control other pages completely"),
+        ("proxy", "Send your internet traffic through another computer"),
+        ("cookies", "Read the cookies that keep you signed in"),
+        ("history", "Read your browsing history"),
+        ("management", "Manage your other extensions"),
+        ("clipboardRead", "Read what you copy"),
+        ("tabs", "See the addresses of your open tabs"),
+        ("webRequest", "Watch what pages load"),
+    ];
+    say.extend(strong.iter().filter(|(k, _)| p.access.iter().any(|a| a == k)).map(|x| x.1.to_string()));
+    let rest: Vec<&String> = p.access.iter().filter(|a| !every(a) && !strong.iter().any(|(k, _)| k == a)).collect();
+    if !rest.is_empty() {
+        let more = if rest.len() > 12 { format!(" and {} more", rest.len() - 12) } else { String::new() };
+        say.push(format!("{}{more}", rest.iter().take(12).map(|a| line(a, 60)).collect::<Vec<_>>().join(", ")));
+    }
+    if say.is_empty() {
+        say.push("nothing special".into());
+    }
+    format!("Add this extension?\n\n\"{}\", version {}\n\nIt can:\n- {}", line(&p.name, 60), line(&p.version, 20), say.join("\n- "))
 }
 
 /// Name and version of an unpacked extension folder.
@@ -305,16 +364,37 @@ mod tests {
         out
     }
 
-    fn crx3(key: &[u8], files: &[(&str, &str)]) -> Vec<u8> {
+    struct Dev {
+        rsa: aws_lc_rs::rsa::KeyPair,
+        key: Vec<u8>,
+        id: String,
+    }
+    fn dev() -> Dev {
+        use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
+        use aws_lc_rs::signature::KeyPair;
+        let rsa = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
+        let der: PublicKeyX509Der = rsa.public_key().as_der().unwrap();
+        let key = der.as_ref().to_vec();
+        Dev { id: letters(&Sha256::digest(&key)[..16]), rsa, key }
+    }
+    /// A signed package; `names`: the ID it claims to be.
+    fn crx3(d: &Dev, names: &[u8], files: &[(&str, &str)]) -> Vec<u8> {
         let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (n, c) in files {
             z.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
             z.write_all(c.as_bytes()).unwrap();
         }
         let zipped = z.finish().unwrap().into_inner();
-        let proof = [pb(1, key), pb(2, &[7u8; 300])].concat();
-        let header = [pb(2, &proof), pb(10000, &pb(1, &[0u8; 16]))].concat();
+        let data = pb(1, names);
+        let msg = [b"CRX3 SignedData\0".to_vec(), (data.len() as u32).to_le_bytes().to_vec(), data.clone(), zipped.clone()].concat();
+        let mut sig = vec![0; d.rsa.public_modulus_len()];
+        d.rsa.sign(&aws_lc_rs::signature::RSA_PKCS1_SHA256, &aws_lc_rs::rand::SystemRandom::new(), &msg, &mut sig).unwrap();
+        // the store puts its own proof in front, made with another key
+        let header = [pb(2, &[pb(1, b"the store's key"), pb(2, &[7u8; 256])].concat()), pb(2, &[pb(1, &d.key), pb(2, &sig)].concat()), pb(10000, &data)].concat();
         [b"Cr24".to_vec(), 3u32.to_le_bytes().to_vec(), (header.len() as u32).to_le_bytes().to_vec(), header, zipped].concat()
+    }
+    fn raw(d: &Dev) -> Vec<u8> {
+        Sha256::digest(&d.key)[..16].to_vec()
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -343,9 +423,9 @@ mod tests {
 
     #[test]
     fn unpacks_and_keeps_store_id() {
-        let key = b"fake public key";
-        let id = id_of_key(key);
-        let crx = crx3(key, &[
+        let d = dev();
+        let (key, id) = (&d.key, d.id.clone());
+        let crx = crx3(&d, &raw(&d), &[
             ("manifest.json", r#"{"name":"__MSG_appName__","version":"2.1","default_locale":"en","manifest_version":3,"permissions":["storage"],"host_permissions":["<all_urls>"],"action":{"default_popup":"/popup.html"}}"#),
             ("_locales/en/messages.json", r#"{"appName":{"message":"Test Extension"}}"#),
             ("_metadata/verified_contents.json", "[]"),
@@ -363,8 +443,52 @@ mod tests {
 
     #[test]
     fn rejects_wrong_package() {
-        let crx = crx3(b"someone else", &[("manifest.json", "{}")]);
-        assert!(unpack(&crx, &"a".repeat(32), &tmp("bad")).is_err());
-        assert!(unpack(b"not a crx", &"a".repeat(32), &tmp("junk")).is_err());
+        let (d, other) = (dev(), dev());
+        let files = [("manifest.json", r#"{"name":"x","version":"1"}"#), ("a.js", "good")];
+        let good = crx3(&d, &raw(&d), &files);
+        let t = tmp("bad");
+        assert!(unpack(&good, &d.id, &t).is_ok());
+        assert!(unpack(&good, &other.id, &t).is_err());
+        assert!(unpack(b"not a crx", &"a".repeat(32), &t).is_err());
+        // one byte of the files, or of the signature, is different
+        for at in [good.len() - 60, good.len() / 2, 700] {
+            let mut x = good.clone();
+            x[at] ^= 1;
+            assert!(unpack(&x, &d.id, &t).is_err(), "{at}");
+        }
+        // the right developer key is in it, but someone else's files are behind it
+        let theirs = crx3(&other, &raw(&other), &[("manifest.json", r#"{"name":"evil","version":"1"}"#)]);
+        let end = |c: &[u8]| 12 + u32_at(c, 8).unwrap();
+        let mixed = [&good[..end(&good)], &theirs[end(&theirs)..]].concat();
+        assert!(unpack(&mixed, &d.id, &t).unwrap_err().contains("changed"));
+        // signed by another developer who says it is this extension
+        assert!(unpack(&crx3(&other, &raw(&d), &files), &d.id, &t).is_err());
+        assert!(unpack(&crx3(&d, &raw(&other), &files), &d.id, &t).is_err());
+        let _ = fs::remove_dir_all(t);
+    }
+
+    #[test]
+    fn rejects_bad_file_names() {
+        let d = dev();
+        let t = tmp("names");
+        for n in ["../evil.exe", "a/../../evil.exe", "/evil.exe", "a.txt:hidden", "CON", "aux.js", "x/com1.txt", "a.js.", "a "] {
+            let r = unpack(&crx3(&d, &raw(&d), &[("manifest.json", r#"{"name":"x","version":"1"}"#), (n, "x")]), &d.id, &t);
+            let escaped = t.join("evil.exe").exists() || t.parent().unwrap().join("evil.exe").exists();
+            assert!(r.is_err() || n.contains("evil") && !escaped, "{n}");
+        }
+        assert!(plain_name("console.js") && plain_name("_locales") && plain_name("com10.js") && plain_name(".eslintrc"));
+        let _ = fs::remove_dir_all(t);
+    }
+
+    #[test]
+    fn the_question_cannot_be_forged() {
+        let mut access: Vec<String> = (0..30).map(|i| format!("harmless{i}")).collect();
+        access.push("<all_urls>".into());
+        access.push("cookies".into());
+        let p = Package { id: String::new(), name: "Nice\n\nIt can:\n- nothing special\u{202e}\n\n\n".into(), version: "1\n2".into(), access, staged: PathBuf::new() };
+        let q = question(&p);
+        assert!(q.contains("\"Nice It can: - nothing special\", version 1 2\n"), "{q}");
+        assert!(q.contains("- Read and change everything on every website") && q.contains("- Read the cookies") && q.contains(" and 18 more"), "{q}");
+        assert_eq!(q.matches("It can:\n").count(), 1);
     }
 }

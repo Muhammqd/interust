@@ -1,6 +1,6 @@
 [package]
 name = "interust"
-version = "0.16.0"
+version = "0.17.1"
 edition = "2021"
 # Mister Download Manager's engine is part of the program, so all of it is under its licence.
 license = "GPL-3.0-or-later"
@@ -15,7 +15,7 @@ rfd = "0.15"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 # Chrome Web Store: download, check and unpack .crx files
 ureq = "2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 # The download helper (src/dlhelper.rs): Mister Download Manager's engine
 mdm-engine = { path = "vendor/mdm-engine" }

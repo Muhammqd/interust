@@ -82,7 +82,7 @@ if ($LASTEXITCODE -ne 0) { Stop-Here 'The project could not be fetched from GitH
 git -C $work checkout --quiet -B main
 git -C $work rm -r --quiet --ignore-unmatch .
 if (-not (Test-Path -LiteralPath $work)) { New-Item -ItemType Directory $work | Out-Null }
-foreach ($x in 'Cargo.toml', 'Cargo.lock', 'build.rs', 'make-setup.bat', 'publish.bat', 'publish.ps1', 'README.md', 'HANDOFF.md', 'WHATSNEW.txt', 'LICENSE', '.gitignore', '.gitattributes', '.github', 'examples', 'src', 'assets', 'vendor', 'installer') {
+foreach ($x in 'Cargo.toml', 'Cargo.lock', 'build.rs', 'make-setup.bat', 'check-graphics.bat', 'check-graphics.ps1', 'publish.bat', 'publish.ps1', 'README.md', 'HANDOFF.md', 'WHATSNEW.txt', 'LICENSE', '.gitignore', '.gitattributes', '.github', 'src', 'assets', 'vendor', 'installer') {
   if (-not (Test-Path -LiteralPath "$PSScriptRoot/$x")) { Stop-Here "$x is missing. Unzip the whole project again." }
   Copy-Item -LiteralPath "$PSScriptRoot/$x" -Destination $work -Recurse -Force
 }

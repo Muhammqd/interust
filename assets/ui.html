@@ -57,11 +57,11 @@ body.mini #menu{display:none}
 .dl .da button{border:0;background:none;color:var(--text);font-size:12px;height:28px;padding:0 9px;border-radius:7px;cursor:pointer}
 .dl .da button:hover{background:var(--line)}
 .dl .bar{position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--line)}
-.dl .bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .25s linear}
+.dl .bar i{display:block;height:100%;width:0;background:var(--acc)}
 .dl.paused .bar i,.dl.waiting .bar i{background:var(--muted)}
 .dl.done .bar,.dl.failed .bar{display:none}
 .dl.failed .ds{color:#f28b82}
-.dl.unk.downloading .bar i{width:30%;animation:slide 1.3s ease-in-out infinite;transition:none}
+.dl.unk.downloading .bar i{width:30%;animation:slide 4s steps(8) infinite}
 @keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(340%)}}
 #shelf{position:absolute;left:0;right:0;bottom:0;height:60px;display:flex;align-items:center;gap:8px;padding:0 10px;background:var(--panel);border-top:1px solid var(--line)}
 #shelf[hidden]{display:none}
@@ -203,6 +203,8 @@ input[type=range]:active::-webkit-slider-thumb{transform:scale(1.35);box-shadow:
 .mini-wcs{position:absolute;right:0;top:0;display:flex}
 .mini-wcs button{border:0;background:none;color:var(--muted);width:30px;height:14px;font-size:9px;line-height:1;cursor:pointer;padding:0}
 .mini-wcs button:hover{color:#fff}
+#fsn{position:fixed;inset:0 0 auto;height:38px;z-index:50;display:flex;align-items:center;justify-content:center;background:var(--panel);color:var(--text);font-size:14px}
+#fsn[hidden]{display:none}
 #updn,#popn{display:flex;align-items:center;gap:6px;min-width:0;font-size:13px;color:var(--muted);animation:popn .2s ease-out}
 #updn[hidden],#popn[hidden],#popn:not([hidden])+#updn{display:none}
 #updn span,#popn span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:230px}
@@ -248,6 +250,8 @@ input[type=range]:active::-webkit-slider-thumb{transform:scale(1.35);box-shadow:
  <button class="nb" title="Hide toolbar" onclick="post({c:'hide'})">&#9650;</button>
  <button class="nb" id="dots" title="Menu"><svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg></button>
 </div>
+
+<div id="fsn" hidden></div>
 
 <div id="menu" hidden>
  <button data-p="bookmarks" title="Ctrl+B"><span>Bookmarks</span></button>
@@ -499,6 +503,7 @@ function updRows(){var b=$('upds');if(!b)return;b.textContent='';
   b.appendChild(row('Update automatically','Looks for a new version once a day and downloads it in the background',mkToggle('auto_update')));
   var n=U.s==='ready'?U.n:UM.news;if(n){var w=row('What\u2019s new in '+(U.s==='ready'?U.v:UM.now),n.replace(/^- /gm,''),el('span'));w.querySelector('small').style.whiteSpace='pre-line';b.appendChild(w)}
 }
+rb.fs=function(site){$('fsn').hidden=site===null;$('fsn').textContent=(site||'This page')+' is now full screen. Press Esc to leave.'};
 var popT=0,popTab=0;
 function popHide(){clearTimeout(popT);$('popn').hidden=true}
 rb.blocked=function(o){var t=$('popn').firstChild;t.textContent=(o.popup?'Popup blocked: ':'Redirect blocked: ')+o.to;t.title=o.url;
@@ -944,6 +949,7 @@ function renderSettings(){
     mkSlider('heap_mb',0,2048,64,function(v){return v?v+' MB':'Default'}),true));
   p.appendChild(row('Hard limit','If a page stays over the memory limit after everything else, reload it (YouTube resumes where you were)',mkToggle('hard_limit')));
   p.appendChild(row('GPU acceleration','Smoother video and scrolling. Turn off only if you see glitches',mkToggle('gpu'),true));
+  if(S.gpu)p.appendChild(row('Safer graphics','Keeps videos out of a separate screen layer that can make the screen flicker or go black on some computers, mostly laptops with two graphics chips or G-Sync',mkToggle('calm_gpu'),true));
   p.appendChild(row('Low memory mode','Fewer helper processes and no page cache for the Back button',mkToggle('low_memory'),true));
   var fm=el('button','btn','Free memory now');fm.onclick=function(){post({c:'cleanup_now'})};
   p.appendChild(row('Free memory now','Runs a cleanup immediately',fm));
@@ -958,6 +964,7 @@ function renderSettings(){
   p.appendChild(row('Cookies','Third-party blocking stops cross-site tracking cookies. Applies to new tabs',
     mkSelect('cookies',[['0','Allow all'],['1','Block third-party'],['2','Block all']],true),true));
   p.appendChild(row('Clear cookies when closing','Wipes cookies and site data the next time the browser starts',mkToggle('clear_cookies_on_exit')));
+  p.appendChild(row('Warn about dangerous websites and downloads','Microsoft SmartScreen, the same as in Edge. To check them, Microsoft gets addresses you visit and details of files you download',mkToggle('safe_sites'),true));
   p.appendChild(row('Block popups and redirects to ads','Stops ads that open when you click something on a website. A short note at the top lets you open what was blocked',mkToggle('block_popups')));
   (S.popup_sites||[]).forEach(function(h){var b=el('button','btn','Remove');b.onclick=function(){post({c:'popup_forget',site:h})};var w=row(h,'Popups are allowed on this site',b);w.style.paddingLeft='22px';p.appendChild(w)});
 

@@ -33,7 +33,7 @@ copy /y target\setup\release\interust.exe installer\files\ >nul
 if errorlevel 1 goto failed
 if exist target\setup\release\WebView2Loader.dll copy /y target\setup\release\WebView2Loader.dll installer\files\ >nul
 copy /y LICENSE installer\files\LICENSE.txt >nul
-"%SystemRoot%\System32\tar.exe" -a -c -f "%TEMP%\interust-source.zip" --exclude=installer/files Cargo.toml Cargo.lock build.rs make-setup.bat publish.bat publish.ps1 README.md HANDOFF.md WHATSNEW.txt LICENSE .github .gitignore .gitattributes examples src assets vendor installer
+"%SystemRoot%\System32\tar.exe" -a -c -f "%TEMP%\interust-source.zip" --exclude=installer/files Cargo.toml Cargo.lock build.rs make-setup.bat check-graphics.bat check-graphics.ps1 publish.bat publish.ps1 README.md HANDOFF.md WHATSNEW.txt LICENSE .github .gitignore .gitattributes src assets vendor installer
 if errorlevel 1 goto failed
 move /y "%TEMP%\interust-source.zip" installer\files\interust-source.zip >nul
 if errorlevel 1 goto failed

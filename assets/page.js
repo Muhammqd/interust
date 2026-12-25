@@ -4,9 +4,24 @@
 
   // ---- config: baked in when the tab is created, refreshed live by the browser ----
   var C = __CFG__;
-  window.__rbSet = function (c) { C = c; refreshStyle(); };
 
-  function send(m) { try { window.ipc.postMessage(m); } catch (e) {} }
+  // ---- talking to the browser ----
+  // The browser hears only messages with this tab's secret word (bridge.rs), or every website could
+  // close tabs, open windows and use the translation key. So the page must never get to see it: the
+  // engine's own function is taken now, before the page can put another in its place, and it goes
+  // nowhere else.
+  var WORD = '__WORD__:', tell = null;
+  try { var wv = window.chrome.webview; tell = wv.postMessage.bind(wv); } catch (e) {}
+  function send(m) { try { if (tell) tell(WORD + m); } catch (e) {} }
+  // What the browser calls in the page. Fixed, or a page could put its own function there and read
+  // what it is given (such as the list of sites without shields).
+  function open_(name, f) { try { Object.defineProperty(window, name, { value: f }); } catch (e) {} }
+  open_('__rbSet', function (c) { C = c; refreshStyle(); });
+  // For the memory cleanup. Pages get no hold of it: it helps attacks on the engine.
+  var gc = window.gc; try { window.gc = undefined; } catch (e) {} // (it cannot be deleted)
+  var gcAt = 0;
+  open_('__rbGc', function () { var n = Date.now(); if (gc && n - gcAt > 1000) { gcAt = n; gc(); } });
+
   var isTop = false;
   try { isTop = (window.top === window); } catch (e) {}
   // the home page: not from a website, so nothing there needs hiding (and its pictures stay clean)
@@ -18,11 +33,7 @@
   var compat = /(^|\.)(youtube\.com|youtube-nocookie\.com|google\.com|googlevideo\.com|gstatic\.com|ytimg\.com|translate\.goog)$/.test(host);
   function on() { return !!(C && C.on && C.off.indexOf(host) < 0); }
 
-  // ---- always on: fullscreen reporting, shortcuts, single-page-app URL tracking ----
-  document.addEventListener('fullscreenchange', function () {
-    send(document.fullscreenElement ? 'fs:1' : 'fs:0');
-  });
-
+  // ---- always on: shortcuts ----
   // Browser shortcuts. Reload/back/forward/find/print are left to the engine itself.
   function shortcut(e) {
     var k = (e.key || '').toLowerCase(), c = e.ctrlKey || e.metaKey, a = e.altKey, sh = e.shiftKey;
@@ -52,16 +63,17 @@
     return null;
   }
   window.addEventListener('keydown', function (e) {
+    if (!e.isTrusted) return; // pressed by a script, not by a person
     var c = shortcut(e);
     if (c) { e.preventDefault(); e.stopPropagation(); send('key:' + c); }
   }, true);
 
-  window.addEventListener('click', function () { send('click'); }, true);
+  window.addEventListener('click', function (e) { if (e.isTrusted) send('click'); }, true);
 
   // Ctrl + scroll wheel (and touchpad pinch) zooms the page.
   var wheelAt = 0;
   window.addEventListener('wheel', function (e) {
-    if (!e.ctrlKey) return;
+    if (!e.ctrlKey || !e.isTrusted) return;
     e.preventDefault();
     var n = Date.now();
     if (n - wheelAt < 90) return;
@@ -232,7 +244,7 @@
       for (var i = 0; i < window.frames.length; i++) { try { window.frames[i].postMessage({ __rbVol: boost }, '*'); } catch (e) {} }
     }
     function set(v) { boost = Math.min(6, Math.max(1, +v || 1)); said = ''; apply(); toFrames(); }
-    window.__rbVol = set;
+    open_('__rbVol', set);
     window.addEventListener('message', function (e) {
       var d = e.data;
       if (!d || typeof d !== 'object') return;
@@ -271,17 +283,6 @@
       }
       if (addBtn) addBtn.style.display = onItem ? 'block' : 'none';
     }, 500);
-  }
-
-  if (isTop) {
-    var lastU = location.href;
-    var rep = function () { if (location.href !== lastU) { lastU = location.href; send('url:' + lastU); } };
-    ['pushState', 'replaceState'].forEach(function (m) {
-      var o = history[m];
-      history[m] = function () { var r = o.apply(this, arguments); setTimeout(rep, 0); return r; };
-    });
-    window.addEventListener('popstate', rep);
-    window.addEventListener('hashchange', rep);
   }
 
   function onRoot(fn) {
@@ -391,7 +392,7 @@
     var QL = ['tiny', 'small', 'medium', 'large', 'hd720', 'hd1080', 'hd1440', 'hd2160', 'highres'];
     var QMAP = { 1080: 'hd1080', 720: 'hd720', 480: 'large', 360: 'medium' };
     var lean = 0;
-    window.__rbLean = function () { lean = 1; };
+    open_('__rbLean', function () { lean = 1; });
     setInterval(function () {
       var cap = (C && C.vq) | 0;
       if (lean && (!cap || cap > 480)) cap = 480;
@@ -615,7 +616,7 @@
       if (flying.size) showBar('Translating to ' + (NAMES[target] || target) + '\u2026 ' + Math.floor(100 * finished / total) + '%', [['Stop', original]]);
       else { showBar('Translated to ' + (NAMES[target] || target), [['Show original', original], ['Close', hideBar]], 6000); total = finished = 0; }
     };
-    window.__rbTrDone = function (r, out, err) {
+    open_('__rbTrDone', function (r, out, err) {
       var f = flying.get(r);
       if (!f) return;
       if (err === 'busy' && f.tries++ < 20) { setTimeout(function () { if (flying.has(r)) post(r); }, 1500); return; }
@@ -630,7 +631,7 @@
         f.nodes[i].forEach(function (n) { put(n, s, out[i]); });
       });
       pump();
-    };
+    });
     var original = function () {
       active = false;
       if (watcher) watcher.disconnect();
@@ -685,14 +686,14 @@
       });
     }
     // toolbar button
-    window.__rbTr = function () {
+    open_('__rbTr', function () {
       if (active) { original(); return; }
       if (C.tk) { start(); return; }
       var sel = '';
       try { sel = String(window.getSelection()).trim(); } catch (e) {}
       if (APP && !sel) { appHelp(); return; }
       send('trpage:' + sel.slice(0, 1500));
-    };
+    });
 
     var check = function () {
       if (active || !C || !(C.tr > 0) || (APP && !C.tk) || /\.translate\.goog$/.test(host) || /(^|\.)google\./.test(host)) return;

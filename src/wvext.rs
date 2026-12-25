@@ -126,8 +126,9 @@ mod imp {
     use serde_json::Value;
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::{
-        take_pwstr, BytesReceivedChangedEventHandler, ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
-        DownloadStartingEventHandler, GetCookiesCompletedHandler, StateChangedEventHandler,
+        take_pwstr, BytesReceivedChangedEventHandler, ContainsFullScreenElementChangedEventHandler, ContextMenuRequestedEventHandler,
+        CustomItemSelectedEventHandler, DownloadStartingEventHandler, GetCookiesCompletedHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+        StateChangedEventHandler, WebMessageReceivedEventHandler,
     };
     use windows::core::{Interface, Result, HSTRING, PWSTR};
     use windows::Win32::Foundation::BOOL;
@@ -151,6 +152,92 @@ mod imp {
     fn flag(f: impl FnOnce(*mut BOOL) -> Result<()>) -> bool {
         let mut b = BOOL::default();
         f(&mut b).is_ok() && b.as_bool()
+    }
+
+    // ---- the page itself: messages, address, full screen
+
+    /// Messages from the page with its address. In place of wry's ipc handler, which ends the whole
+    /// program when the address is one that its parser does not take (blob:, file:, over 64 KB).
+    pub fn on_message(wv: &WebView, f: impl Fn(&str, &str) + 'static) {
+        let h = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+            if let Some(a) = args {
+                let mut p = PWSTR::null();
+                // an error: not a text
+                if unsafe { a.TryGetWebMessageAsString(&mut p) }.is_ok() && !p.is_null() {
+                    f(&text(|p| unsafe { a.Source(p) }), &take_pwstr(p));
+                }
+            }
+            Ok(())
+        }));
+        let _ = unsafe { wv.controller().CoreWebView2().and_then(|c| c.add_WebMessageReceived(&h, &mut EventRegistrationToken::default())) };
+    }
+
+    /// The address of the page that is really shown. (One that a page is only on its way to must
+    /// not be shown as its own: the server may never answer.)
+    pub fn on_source(wv: &WebView, f: impl Fn(String) + 'static) {
+        let h = SourceChangedEventHandler::create(Box::new(move |core, _| {
+            if let Some(c) = core {
+                f(text(|p| unsafe { c.Source(p) }));
+            }
+            Ok(())
+        }));
+        let _ = unsafe { wv.controller().CoreWebView2().and_then(|c| c.add_SourceChanged(&h, &mut EventRegistrationToken::default())) };
+    }
+
+    pub fn on_fullscreen(wv: &WebView, f: impl Fn(bool) + 'static) {
+        let h = ContainsFullScreenElementChangedEventHandler::create(Box::new(move |core, _| {
+            if let Some(c) = core {
+                f(flag(|b| unsafe { c.ContainsFullScreenElement(b) }));
+            }
+            Ok(())
+        }));
+        let _ = unsafe {
+            wv.controller().CoreWebView2().and_then(|c| c.add_ContainsFullScreenElementChanged(&h, &mut EventRegistrationToken::default()))
+        };
+    }
+
+    /// A process of the engine ended by itself: which one and why, for the log.
+    pub fn on_failed(wv: &WebView, f: impl Fn(String) + 'static) {
+        let h = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            if let Some(a) = args {
+                let (mut kind, mut why, mut code) = (COREWEBVIEW2_PROCESS_FAILED_KIND::default(), COREWEBVIEW2_PROCESS_FAILED_REASON::default(), 0i32);
+                let mut what = String::new();
+                unsafe {
+                    let _ = a.ProcessFailedKind(&mut kind);
+                    if let Ok(b) = a.cast::<ICoreWebView2ProcessFailedEventArgs2>() {
+                        let _ = b.Reason(&mut why);
+                        let _ = b.ExitCode(&mut code);
+                        what = text(|p| b.ProcessDescription(p));
+                    }
+                }
+                let name = match kind {
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED => "graphics process",
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => "web engine",
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => "page process",
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => "page process, no answer",
+                    _ => "other process",
+                };
+                f(format!("{name} {what} kind {} reason {} code {code:#x}", kind.0, why.0));
+            }
+            Ok(())
+        }));
+        let _ = unsafe { wv.controller().CoreWebView2().and_then(|c| c.add_ProcessFailed(&h, &mut EventRegistrationToken::default())) };
+    }
+
+    /// Back, forward and reload by the engine itself: a page can replace `history.back`.
+    pub fn go(wv: &WebView, to: &str) {
+        let _ = unsafe {
+            wv.controller().CoreWebView2().and_then(|c| match to {
+                "back" => c.GoBack(),
+                "forward" => c.GoForward(),
+                _ => c.Reload(),
+            })
+        };
+    }
+
+    /// The toolbar: a file or link dropped on it must not open in it.
+    pub fn no_drop(wv: &WebView) {
+        let _ = unsafe { wv.controller().cast::<ICoreWebView2Controller4>().and_then(|c| c.SetAllowExternalDrop(false)) };
     }
 
     // ---- right-click menu
@@ -511,6 +598,12 @@ mod imp {
     use serde_json::Value;
     use std::sync::{Arc, Mutex};
     use wry::WebView;
+    pub fn on_message(_: &WebView, _: impl Fn(&str, &str) + 'static) {}
+    pub fn on_source(_: &WebView, _: impl Fn(String) + 'static) {}
+    pub fn on_fullscreen(_: &WebView, _: impl Fn(bool) + 'static) {}
+    pub fn go(_: &WebView, _: &str) {}
+    pub fn on_failed(_: &WebView, _: impl Fn(String) + 'static) {}
+    pub fn no_drop(_: &WebView) {}
     pub fn page_menu(_: &WebView, _: bool, _: impl Fn(String) + 'static) {}
     pub fn ui_menu(_: &WebView, _: Arc<Mutex<Vec<Value>>>, _: impl Fn(String) + 'static) {}
     pub fn set_muted(_: &WebView, _: bool) {}

@@ -1,3 +1,10 @@
+0.17.1
+- Gentler on the graphics card, against a black screen while downloading or watching videos: Safer graphics in Settings, under Performance.
+- Security update. Websites can no longer crash Interust, press its shortcuts, or show another site's address.
+- Warnings about dangerous websites and downloads (Microsoft SmartScreen). They can be turned off in Settings, under Shields.
+- Extensions are checked for their developer's signature, and the question before adding one says clearly what it can do.
+- A short note shows which site has gone full screen.
+
 0.16.0
 - Your own wallpaper behind the home page: open a new tab, press Customize, then Choose wallpaper. It is also in Settings, under Appearance.
 

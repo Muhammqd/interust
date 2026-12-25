@@ -2,6 +2,7 @@
 # https://github.com/anefzaoui/misterdownloadmanager (commit c5dd9cf, crates/engine).
 # Copyright (c) 2026 Ahmed Nefzaoui, GPL-3.0-or-later (see LICENSE).
 # Changed for Interust (Dec 2026): only this file. Its settings no longer come from a workspace,
+# rquickjs is newer (security fixes, RUSTSEC-2026-0709),
 # and the "browser-connection" feature (needs CMake, LLVM and NASM to build) is left out.
 [package]
 name = "mdm-engine"
@@ -41,7 +42,7 @@ brotli-decompressor = "6.4.0"
 zstd = { version = "0.14.3", default-features = false }
 base64 = { version = "0.23.1" }
 hex = { version = "0.4.3" }
-rquickjs = { version = "0.14.0", default-features = false, features = ["std"] }
+rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
 suppaftp = { version = "12.2.1", default-features = false, features = ["tokio-rustls-aws-lc-rs", "deprecated"] }
 tokio-socks = { version = "0.5.3" }
 hickory-resolver = { version = "0.26.3", default-features = false, features = ["tokio", "tls-aws-lc-rs", "https-aws-lc-rs", "rustls-platform-verifier"] }
@@ -64,7 +65,7 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Glob
 windows-registry = "0.6.1"
 
 [target.'cfg(all(windows, any(target_arch = "x86", target_vendor = "win7")))'.dependencies]
-rquickjs = { version = "0.14.0", default-features = false, features = ["std", "bindgen"] }
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "bindgen"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }

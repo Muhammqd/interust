@@ -1,5 +1,8 @@
 # Builds the setup on GitHub's own computers and publishes it, whenever main has a new version number.
 # Needs the secret INTERUST_KEY, which publish.bat puts in place.
+#
+# Three jobs, so that the build, which runs the code of many libraries, has neither the secret key
+# nor the right to change anything on GitHub. The actions are named by their exact contents.
 name: Publish
 
 on:
@@ -7,81 +10,110 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: publish
   cancel-in-progress: false
 
-defaults:
-  run:
-    shell: pwsh
-
 jobs:
-  setup:
-    runs-on: windows-2022
-    timeout-minutes: 90
-    env:
-      GH_TOKEN: ${{ github.token }}
-      INTERUST_REPO: ${{ github.repository }}
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
+      key: ${{ steps.key.outputs.key }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
 
       - name: Is this version new?
         id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $v = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([0-9.]+)"').Groups[1].Value
-          $have = @(gh release list --limit 200 --json tagName --jq '.[].tagName')
-          if ($LASTEXITCODE) { throw 'The list of releases could not be read.' }
-          "version=$v" >> $env:GITHUB_OUTPUT
-          "new=$(if ($have -contains "v$v") { 'no' } else { 'yes' })" >> $env:GITHUB_OUTPUT
-          "first=$(if ($have.Count) { 'no' } else { 'yes' })" >> $env:GITHUB_OUTPUT
-          Write-Host "Version $v. Published so far: $have"
+          v=$(grep -m1 -oP '^version = "\K[0-9.]+(?=")' Cargo.toml)
+          have=$(gh release list --limit 200 --json tagName --jq '.[].tagName')
+          echo "Version $v. Published so far:" $have
+          new=yes; grep -qxF "v$v" <<<"$have" && new=no
+          first=yes; [ -n "$have" ] && first=no
+          printf 'version=%s\nnew=%s\nfirst=%s\n' "$v" "$new" "$first" >> "$GITHUB_OUTPUT"
+
+      - name: The key
+        id: key
+        if: steps.version.outputs.new == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INTERUST_KEY: ${{ secrets.INTERUST_KEY }}
+          FIRST: ${{ steps.version.outputs.first }}
+        run: |
+          if [ "$FIRST" = no ]; then
+            gh release download --pattern 'update.json*' --dir before
+            bash installer/sign.sh check before/update.json before/update.json.sig
+          fi
+          key=$(bash installer/sign.sh pub)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.new == 'yes'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      INTERUST_REPO: ${{ github.repository }}
+      INTERUST_PUBKEY: ${{ needs.prepare.outputs.key }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Program that makes setup files
-        if: steps.version.outputs.new == 'yes'
+        shell: pwsh
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
 
-      # Everything is built before the secret key is brought in, so no library ever sees it.
-      - name: Build the signing tool
-        if: steps.version.outputs.new == 'yes'
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --locked --example sign --target-dir target\setup
-
-      - name: The key
-        if: steps.version.outputs.new == 'yes'
-        env:
-          INTERUST_KEY: ${{ secrets.INTERUST_KEY }}
-        run: |
-          $sign = 'target\setup\release\examples\sign.exe'
-          $public = & $sign pub
-          if ($LASTEXITCODE) { exit 1 }
-          if ('${{ steps.version.outputs.first }}' -eq 'no') {
-            gh release download --pattern 'update.json*' --dir before
-            if ($LASTEXITCODE) { throw 'The last release could not be read.' }
-            & $sign check before\update.json before\update.json.sig
-            if ($LASTEXITCODE) { exit 1 }
-          }
-          "INTERUST_PUBKEY=$public" >> $env:GITHUB_ENV
-
       - name: Build Interust and its setup
-        if: steps.version.outputs.new == 'yes'
         shell: cmd
         run: call make-setup.bat ci
 
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: setup
+          path: Interust-Setup.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: setup
+          path: built
+
       - name: Sign
-        if: steps.version.outputs.new == 'yes'
         env:
           INTERUST_KEY: ${{ secrets.INTERUST_KEY }}
-        run: |
-          & target\setup\release\examples\sign.exe release Interust-Setup.exe '${{ steps.version.outputs.version }}'
+        run: bash installer/sign.sh release built/Interust-Setup.exe "$VERSION"
 
       - name: Publish
-        if: steps.version.outputs.new == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create 'v${{ steps.version.outputs.version }}' Interust-Setup.exe update.json update.json.sig --target '${{ github.sha }}' --title 'Interust ${{ steps.version.outputs.version }}' --notes-file notes.txt
+          gh release create "v$VERSION" built/Interust-Setup.exe update.json update.json.sig --target "$GITHUB_SHA" --title "Interust $VERSION" --notes-file notes.txt

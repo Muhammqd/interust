@@ -91,14 +91,16 @@ const q=document.getElementById('q');
 q.addEventListener('keydown',function(e){
   if(e.key!=='Enter')return;
   const v=q.value.trim();if(!v)return;
-  if(v.indexOf('://')>=0)location.href=v;
+  if(/^(https?|file|edge):\/\//i.test(v))location.href=v;
   else if(v.indexOf('.')>=0&&v.indexOf(' ')<0)location.href='https://'+v;
   else location.href='__SEARCH__'+encodeURIComponent(v);
 });
 /* ---- sites ---- */
 let S=__HOME__,edit=false,cur=-1,pic='',from=-1;
 const MAX=24,$=i=>document.getElementById(i),A=getComputedStyle(document.documentElement).getPropertyValue('--acc').trim();
-function send(){window.ipc.postMessage('home:'+JSON.stringify(S));draw()}
+/* the browser takes orders for the home page only with this word, which no website knows */
+function say(m){window.ipc.postMessage('home:__WORD__:'+m)}
+function send(){say(JSON.stringify(S));draw()}
 function host(u){try{return new URL(u).hostname.replace(/^www\./,'')}catch(e){return ''}}
 function paint(e,s){
   e.textContent='';e.className='pic';e.style.background=e.style.color='';
@@ -188,7 +190,7 @@ window.__rbWall=async(data,dim)=>{
   if(u)w.src=u;else w.removeAttribute('src');
   w.classList.toggle('on',!!u);document.body.classList.toggle('wall',!!u);$('wdel').hidden=!u;$('wset').textContent=u?'Change wallpaper':'Choose wallpaper'};
 $('wdel').hidden=true;
-$('wset').onclick=()=>wallFile(d=>{$('werr').textContent='';window.ipc.postMessage('home:wall='+d)},m=>{$('werr').textContent=m});
-$('wdel').onclick=()=>window.ipc.postMessage('home:wall=');
-window.ipc.postMessage('home:wall?');
+$('wset').onclick=()=>wallFile(d=>{$('werr').textContent='';say('wall='+d)},m=>{$('werr').textContent=m});
+$('wdel').onclick=()=>say('wall=');
+say('wall?');
 </script></body></html>

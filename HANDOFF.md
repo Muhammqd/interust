@@ -243,7 +243,7 @@ Bookmarks bar, tab search, reader mode, sync, password manager, real network-lev
 - `INTERUST_REPO` and `INTERUST_PUBKEY` are put into the program only when GitHub builds it. A copy built at home, or
   one without `uninstall.exe` beside it, does not update itself.
 - `.github/workflows/publish.yml` runs on every push to `main`: when the version in Cargo.toml has no release yet, it
-  runs `make-setup.bat ci`, signs with `examples/sign.rs` and makes the release. It stops when the secret key is not
+  runs `make-setup.bat ci`, signs with `installer/sign.sh` and makes the release (three jobs since 0.17). It stops when the secret key is not
   the one of the release before. The key (secret `INTERUST_KEY`) is given only to the finished signing tool.
 - `publish.bat` / `publish.ps1`, for the user: installs git and gh, signs in, makes the page and the key
   (`Documents\Interust secret key.txt`), sends only the files named in the script, waits for the result.
@@ -261,3 +261,39 @@ Bookmarks bar, tab search, reader mode, sync, password manager, real network-lev
   `home:wall?` and gets `__rbWall(data, dim)`; Rust keeps no copy. The page turns it into a blob. A picture for a
   1920x1080 screen takes about 8 to 10 MB while a home page is open, nothing on websites.
 - `ownPage` in page.js: no fingerprint noise on the home page, it made speckles in the wallpaper.
+
+## Version 0.17.1: security review (25 Dec 2026)
+
+What was found, and the fix. Keep these rules when changing the code.
+- **A website could end the program**: wry's ipc handler unwraps `http::Uri`, which refuses blob:, data:, file:///C:/ and
+  addresses over 64 KB. Messages now come through `wvext::on_message`. Never use `with_ipc_handler`.
+- **A website could give orders** (close tabs, open panels, use the Microsoft key): `bridge.rs` takes only messages with
+  the secret word that page.js has for that tab. In page.js: only `send()`, never let the word reach a function that the
+  page can replace, check `isTrusted`, and make everything the browser calls with `open_()`. The home page has a word of
+  its own. `links:` needs none, it is an answer to one question of ours.
+- **Another page could open in the toolbar's view** (a link dropped on it) and steer everything: its navigation is
+  closed once our page has loaded, drops are off, and messages from any real address are ignored.
+- **Wrong address in the address bar**: it showed where a page was going, even if that never came. Now `SourceChanged`
+  decides, and names in front of an address (`https://bank.com@evil.com`) are cut off.
+- **SmartScreen was off** (wry's default flags). Now on, setting `safe_sites`.
+- **User scripts** ran on other sites when the address contained the pattern: `bridge::fits` and `fits` in EXT_TEMPLATE.
+- **Store extensions**: the CRX3 signature is checked, bad file names are refused, `webstore::question` cannot be forged.
+- **Publishing**: the build with all libraries has neither the key nor write access; actions are pinned to a commit.
+- Libraries: zip 9, rquickjs 0.15 (7 advisories before, none after; run `cargo audit` now and then).
+- Smaller: `gc()` is hidden from pages, back/forward/reload go through the engine, titles are cut to 300 characters, file
+  names are always quoted for explorer, Microsoft's WebView2 setup runs from a new folder.
+- Known and left: `gc()` is still there in web workers (`--expose-gc`); a page can say it was a link click to get past
+  the popup blocker through a frame (`__rbLink`); the Microsoft Translator key is plain text in settings.json; the setup
+  has no Windows publisher certificate.
+- Tested: rules in Rust with 600,000 broken inputs, a hostile page in Chromium that tries to forge messages and steal the
+  word, the Linux jobs of the workflow with a pretend gh. Not run on Windows.
+
+## Version 0.17.1: black screen (Windows' window manager crashes)
+
+- Reported on a Lenovo LOQ (i7-13650HX with its own graphics, RTX 4060, G-Sync monitor): dwm crashes at the start, while
+  downloading and in long videos, again as soon as Interust has the focus. Cause not proven yet.
+- Changed: `tame_pids` keeps the graphics process out of the memory trimming and the CPU limit; the download bar is drawn
+  once a second and without a moving transition (it made the whole toolbar view redraw at the monitor's rate for as long as
+  a download ran); `calm_gpu` (default on) turns the engine's video overlays off.
+- `engine-log.txt` in the data folder: every time a process of the web engine ends by itself.
+- `check-graphics.bat` (+ .ps1) only reads: graphics chips, drivers, overlay settings and errors of the last 7 days.

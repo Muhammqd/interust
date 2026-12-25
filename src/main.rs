@@ -1,6 +1,7 @@
 // No black console window behind the browser. `cargo run` without --release still has one, for messages.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bridge;
 mod chrome_ext;
 mod dlhelper;
 mod engine;
@@ -19,6 +20,7 @@ mod wvext;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,6 +41,8 @@ use wry::{
 const SIDEBAR_W: f64 = 0.0;
 const TOP_H: f64 = 90.0;
 const PAD: f64 = 0.0;
+/// the note above a page that has just gone full screen
+const FS_NOTE_H: f64 = 38.0;
 const STRIP_H: f64 = 14.0;
 /// Height of the three-dots menu row; ui.html uses the same number.
 const MENU_H: f64 = 46.0;
@@ -84,6 +88,7 @@ struct Settings {
     engine: usize,
     // performance
     gpu: bool,
+    calm_gpu: bool,
     low_memory: bool,
     heap_mb: u32,
     ram_limit_mb: u32,
@@ -102,6 +107,8 @@ struct Settings {
     clear_cookies_on_exit: bool,
     block_popups: bool,
     auto_update: bool,
+    /// Microsoft SmartScreen: warnings about fake and harmful sites and downloads
+    safe_sites: bool,
     /// the picture itself is in wallpaper.txt
     wallpaper: bool,
     wall_dim: u8,
@@ -148,6 +155,7 @@ impl Default for Settings {
         Settings {
             engine: 0,
             gpu: true,
+            calm_gpu: true,
             low_memory: false,
             heap_mb: 0,
             ram_limit_mb: 0,
@@ -165,6 +173,7 @@ impl Default for Settings {
             clear_cookies_on_exit: false,
             block_popups: true,
             auto_update: true,
+            safe_sites: true,
             wallpaper: false,
             wall_dim: 30,
             popup_sites: Vec::new(),
@@ -300,7 +309,10 @@ fn push_rules(rules: &mut Vec<String>, list: &[&str]) {
 /// Command-line flags for the WebView2 engine. Every webview must use the same string,
 /// and a change needs a restart.
 fn build_args(s: &Settings) -> String {
-    let mut feats = String::from("msWebOOUI,msPdfOOUI,msSmartScreenProtection");
+    let mut feats = String::from("msWebOOUI,msPdfOOUI");
+    if !s.safe_sites {
+        feats.push_str(",msSmartScreenProtection");
+    }
     // an empty page process kept ready for the next website: memory for a moment of speed
     feats.push_str(",SpareRendererForSitePerProcess");
     let mut parts: Vec<String> = Vec::new();
@@ -316,6 +328,13 @@ fn build_args(s: &Settings) -> String {
     }
     if !s.gpu {
         parts.push("--disable-gpu".into());
+    } else if s.calm_gpu {
+        // No layers of their own on the screen for videos. Together with G-Sync or two graphics chips,
+        // those can make Windows' own window manager fail. (Newer engines read the second spelling.)
+        feats.push_str(",DirectCompositionVideoOverlays,DirectCompositionSoftwareOverlays");
+        for f in ["--disable-direct-composition-video-overlays", "--disable_direct_composition_video_overlays=1", "--disable_direct_composition_sw_video_overlays=1"] {
+            parts.push(f.into());
+        }
     }
     if s.shields && s.cookies > 0 {
         parts.push("--test-third-party-cookie-phaseout".into());
@@ -399,7 +418,7 @@ fn theme_css(t: &Theme) -> String {
 
 fn normalize(input: &str, search: &str) -> String {
     let s = input.trim();
-    if s.contains("://") {
+    if bridge::may_open(s) {
         s.to_string()
     } else if s.contains('.') && !s.contains(' ') {
         format!("https://{s}")
@@ -424,7 +443,8 @@ fn host_of(u: &str) -> String {
     let end = rest.find(|c: char| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
     let auth = &rest[..end];
     let auth = auth.rsplit('@').next().unwrap_or(auth);
-    auth.split(':').next().unwrap_or(auth).to_lowercase()
+    let port = auth.rfind(']').unwrap_or(0); // the colons of [::1] are not a port's
+    auth[..auth[port..].find(':').map_or(auth.len(), |i| port + i)].to_lowercase()
 }
 
 fn descendants(sys: &System, root: u32) -> Vec<u32> {
@@ -629,11 +649,16 @@ const EXT_TEMPLATE: &str = r#"(function(){
   var KEY=__KEY__; if(window[KEY])return;
   var isTop=false;try{isTop=window.top===window}catch(x){}
   if(!isTop&&!__ALL__)return;
-  var M=__MATCHES__,ok=false;
-  for(var i=0;i<M.length;i++){
-    var re=new RegExp('^'+M[i].replace(/[.+?^${}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*')+'$');
-    if(re.test(location.href)){ok=true;break}
+  // the same rules as bridge::fits
+  function glob(p,x){return new RegExp('^'+p.replace(/[.+?^${}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*')+'$').test(x)}
+  function fits(p){
+    p=p.trim();if(!/^https?:$/.test(location.protocol))return false;
+    if(p==='*'||p==='<all_urls>')return true;
+    var i=p.indexOf('://'),ps=i<0?'*':p.slice(0,i),r=i<0?p:p.slice(i+3),k=r.indexOf('/'),ph=(k<0?r:r.slice(0,k)).toLowerCase(),pp=k<0?'*':r.slice(k),h=location.host;
+    var b=ph.slice(0,2)==='*.'?ph.slice(2):'*';
+    return glob(ps,location.protocol.slice(0,-1))&&(b.indexOf('*')<0?h===b||h.slice(-b.length-1)==='.'+b:glob(ph,h))&&glob(pp,location.pathname+location.search);
   }
+  var M=__MATCHES__,ok=M.some(fits);
   if(!ok)return;
   window[KEY]=1;
   var CSS=__CSS__;
@@ -837,10 +862,9 @@ enum UserEvent {
     Restore,
     Ui(String),
     Url(u64, String),
-    PageUrl(u64, String),
     Title(u64, String),
     Fullscreen(u64, bool),
-    PageKey(String),
+    PageKey(u64, String),
     Vol(u64, bool),
     TrAsk(u64, String),
     /// open through Google's website translator: (tab, selected text, automatic)
@@ -856,6 +880,8 @@ enum UserEvent {
     /// this tab was stopped from going there
     NavStopped(u64, String),
     Update(update::State),
+    /// the note about a full screen page has been there long enough
+    FsNoteOver,
     /// look again at what `waiting` holds
     PopupCheck,
     Dl(wvext::DlInfo),
@@ -981,6 +1007,11 @@ struct Browser {
     cleaned: bool,
     last_gc: Instant,
     last_popup: Instant,
+    /// the secret of the home page (bridge.rs)
+    home_word: String,
+    /// sites that were full screen since the start, and whether the note about it is up
+    fs_seen: HashSet<String>,
+    fs_note: bool,
     update: Option<update::State>,
     update_busy: bool,
     /// when to look for a new version next
@@ -1072,6 +1103,9 @@ impl Browser {
             update: None,
             update_busy: false,
             update_at: Instant::now() + Duration::from_secs(30),
+            home_word: bridge::secret(),
+            fs_seen: HashSet::new(),
+            fs_note: false,
             last_popup: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
@@ -1127,7 +1161,9 @@ impl Browser {
     fn content_bounds(&self) -> Rect {
         let s = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
         let shelf = if self.shelf_open { SHELF_H } else { 0.0 };
-        let (x, y, w, h) = if self.fullscreen || self.kiosk {
+        let (x, y, w, h) = if self.fullscreen && self.fs_note {
+            (0.0, FS_NOTE_H, s.width, s.height - FS_NOTE_H)
+        } else if self.fullscreen || self.kiosk {
             (0.0, 0.0, s.width, s.height)
         } else if self.ui_hidden {
             (0.0, STRIP_H, s.width, s.height - STRIP_H - shelf)
@@ -1383,6 +1419,7 @@ impl Browser {
             .replace("__THEME__", &theme_css(&self.settings.theme))
             .replace("__NOTE__", note)
             .replace("__SEARCH__", ENGINES[self.settings.engine.min(3)].1)
+            .replace("__WORD__", &self.home_word)
             .replace("__HOME__", &self.home_json())
     }
 
@@ -1396,7 +1433,8 @@ impl Browser {
             self.proxy.clone(),
             self.proxy.clone(),
         );
-        let init = PAGE_JS.replace("__CFG__", &self.cfg.lock().map(|g| g.clone()).unwrap_or_default());
+        let word = bridge::secret();
+        let init = PAGE_JS.replace("__WORD__", &word).replace("__CFG__", &self.cfg.lock().map(|g| g.clone()).unwrap_or_default());
 
         let mut b = tune(WebViewBuilder::new())
             .with_bounds(self.content_bounds())
@@ -1404,56 +1442,11 @@ impl Browser {
             .with_visible(!behind)
             .with_focused(!behind)
             .with_initialization_script(&init)
-            .with_ipc_handler(move |req| {
-                let m = req.body().as_str();
-                // Install requests count only from the real store, and the ID is taken from
-                // the address WebView2 reports, never from the message.
-                let from_store = req.uri().scheme_str() == Some("https")
-                    && req.uri().host() == Some("chromewebstore.google.com");
-                let ev = if m == "crx:install" {
-                    from_store.then(|| UserEvent::CrxRequest(req.uri().to_string()))
-                } else if m == "fs:1" {
-                    Some(UserEvent::Fullscreen(id, true))
-                } else if m == "vol:ok" || m == "vol:no" {
-                    Some(UserEvent::Vol(id, m == "vol:ok"))
-                } else if m == "fs:0" {
-                    Some(UserEvent::Fullscreen(id, false))
-                } else if let Some(h) = m.strip_prefix("home:") {
-                    // websites may not change the home page
-                    (!matches!(req.uri().scheme_str(), Some("http") | Some("https")))
-                        .then(|| UserEvent::Home(id, h.to_string()))
-                } else if m == "click" {
-                    Some(UserEvent::PageClick)
-                } else if let Some(l) = m.strip_prefix("link:") {
-                    popups::clicked(id, l);
-                    None
-                } else if let Some(l) = m.strip_prefix("links:") {
-                    Some(UserEvent::Grabbed(id, l.to_string()))
-                } else if m == "trback" {
-                    Some(UserEvent::TrBack(id))
-                } else if m == "trauto" {
-                    Some(UserEvent::TrPage(id, String::new(), true))
-                } else if let Some(t) = m.strip_prefix("trpage:") {
-                    Some(UserEvent::TrPage(id, t.chars().take(1500).collect(), false))
-                } else if let Some(t) = m.strip_prefix("tr:") {
-                    Some(UserEvent::TrAsk(id, t.to_string()))
-                } else if let Some(k) = m.strip_prefix("key:") {
-                    Some(UserEvent::PageKey(k.to_string()))
-                } else if let Some(u) = m.strip_prefix("url:") {
-                    Some(UserEvent::PageUrl(id, u.to_string()))
-                } else {
-                    None
-                };
-                if let Some(e) = ev {
-                    let _ = p_ipc.send_event(e);
-                }
-            })
             .with_navigation_handler(move |u| {
                 if !popups::navigation(id, &u) {
                     let _ = p_nav.send_event(UserEvent::NavStopped(id, u));
                     return false;
                 }
-                let _ = p_nav.send_event(UserEvent::Url(id, u));
                 true
             })
             .with_on_page_load_handler(move |ev, _u| {
@@ -1484,6 +1477,32 @@ impl Browser {
             None => b.with_html(self.start_page(incognito)),
         };
         let wv = b.build_as_child(&self.window)?;
+        let home = self.home_word.clone();
+        wvext::on_message(&wv, move |source, m| {
+            use bridge::Msg;
+            let ev = match bridge::read(&word, &home, source, m) {
+                Some(Msg::Install) => UserEvent::CrxRequest(source.to_string()),
+                Some(Msg::Vol(ok)) => UserEvent::Vol(id, ok),
+                Some(Msg::Home(h)) => UserEvent::Home(id, h.to_string()),
+                Some(Msg::Click) => UserEvent::PageClick,
+                Some(Msg::Link(l)) => return popups::clicked(id, l),
+                Some(Msg::Links(l)) => UserEvent::Grabbed(id, l.to_string()),
+                Some(Msg::TrBack) => UserEvent::TrBack(id),
+                Some(Msg::TrAuto) => UserEvent::TrPage(id, String::new(), true),
+                Some(Msg::TrPage(t)) => UserEvent::TrPage(id, t.chars().take(1500).collect(), false),
+                Some(Msg::Tr(t)) => UserEvent::TrAsk(id, t.to_string()),
+                Some(Msg::Key(k)) => UserEvent::PageKey(id, k.to_string()),
+                None => return,
+            };
+            let _ = p_ipc.send_event(ev);
+        });
+        let (p_url, p_fs) = (self.proxy.clone(), self.proxy.clone());
+        wvext::on_source(&wv, move |u| {
+            let _ = p_url.send_event(UserEvent::Url(id, u));
+        });
+        wvext::on_fullscreen(&wv, move |on| {
+            let _ = p_fs.send_event(UserEvent::Fullscreen(id, on));
+        });
         let p_offer = self.proxy.clone();
         wvext::watch_downloads(
             &wv,
@@ -1622,6 +1641,12 @@ impl Browser {
         self.push_state();
     }
 
+    fn go_active(&self, to: &str) {
+        if let Some(t) = self.tabs.get(self.active) {
+            wvext::go(&t.webview, to);
+        }
+    }
+
     fn eval_active(&self, js: &str) {
         if let Some(t) = self.tabs.get(self.active) {
             let _ = t.webview.evaluate_script(js);
@@ -1633,6 +1658,7 @@ impl Browser {
             return;
         }
         self.tabs[self.active].discarded = false;
+        self.tabs[self.active].url = bridge::shown(url); // where the user is going, not a page
         popups::wanted(self.tabs[self.active].id, url);
         let _ = self.tabs[self.active].webview.load_url(url);
         let _ = self.tabs[self.active].webview.focus();
@@ -1730,17 +1756,17 @@ impl Browser {
             }
             "back" => {
                 self.close_panel();
-                self.eval_active("history.back()");
+                self.go_active("back");
                 self.push_state();
             }
             "forward" => {
                 self.close_panel();
-                self.eval_active("history.forward()");
+                self.go_active("forward");
                 self.push_state();
             }
             "reload" => {
                 self.close_panel();
-                self.eval_active("location.reload()");
+                self.go_active("reload");
                 self.push_state();
             }
             "newtab" => self.new_tab(None, false, None),
@@ -2157,17 +2183,17 @@ impl Browser {
             "bookmark" => self.toggle_bookmark(),
             "reload" | "hardreload" => {
                 self.close_panel();
-                self.eval_active("location.reload()");
+                self.go_active("reload");
                 self.push_state();
             }
             "back" => {
                 self.close_panel();
-                self.eval_active("history.back()");
+                self.go_active("back");
                 self.push_state();
             }
             "forward" => {
                 self.close_panel();
-                self.eval_active("history.forward()");
+                self.go_active("forward");
                 self.push_state();
             }
             "nexttab" => self.cycle_tab(1),
@@ -2460,11 +2486,6 @@ impl Browser {
                 return;
             }
         };
-        let access = if p.access.is_empty() {
-            "nothing special".to_string()
-        } else {
-            p.access.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
-        };
         // Chrome allows tab capture only after a click on a real toolbar icon, which WebView2 lacks.
         let warn = if p.access.iter().any(|a| a == "tabCapture") {
             "WARNING: this extension captures tab sound or video, which cannot work in this browser. \
@@ -2474,7 +2495,7 @@ impl Browser {
         };
         let answer = rfd::MessageDialog::new()
             .set_title("Add extension?")
-            .set_description(format!("{warn}Add \"{}\" {}?\n\nIt asks for:\n{}", p.name, p.version, access))
+            .set_description(format!("{warn}{}", webstore::question(&p)))
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
         let dest = crx_dir().join(&p.id);
@@ -2558,13 +2579,19 @@ impl Browser {
 
     fn apply_extensions_live(&self) {
         for t in &self.tabs {
-            if t.incognito || t.discarded {
-                continue;
-            }
-            for e in &self.extensions {
-                if !self.settings.ext_off.contains(&e.id) {
-                    let _ = t.webview.evaluate_script(&ext_script(e));
-                }
+            self.extensions_into(t);
+        }
+    }
+
+    /// Into a page that is already open. The address is checked here: a page that runs could trick
+    /// the check inside the script and read what is meant for another site.
+    fn extensions_into(&self, t: &Tab) {
+        if t.incognito || t.discarded {
+            return;
+        }
+        for e in &self.extensions {
+            if !self.settings.ext_off.contains(&e.id) && e.matches.iter().any(|m| bridge::fits(m, &t.url)) {
+                let _ = t.webview.evaluate_script(&ext_script(e));
             }
         }
     }
@@ -2613,12 +2640,13 @@ impl Browser {
         #[cfg(windows)]
         {
             let mut cmd = std::process::Command::new("explorer");
+            use std::os::windows::process::CommandExt;
             if show {
                 // explorer wants the quotes around the path only
-                use std::os::windows::process::CommandExt;
                 cmd.raw_arg(format!("/select,\"{path}\""));
             } else {
-                cmd.arg(&path);
+                // always in quotes: explorer takes a comma in a name for the start of an option
+                cmd.raw_arg(format!("\"{path}\""));
             }
             let _ = cmd.spawn();
         }
@@ -2644,6 +2672,7 @@ impl Browser {
                     }
                 }
                 "on_close" => s.on_close = n.unwrap_or(0).min(2) as u8,
+                "calm_gpu" => s.calm_gpu = b.unwrap_or(s.calm_gpu),
                 "gpu" => s.gpu = b.unwrap_or(s.gpu),
                 "hard_limit" => s.hard_limit = b.unwrap_or(s.hard_limit),
                 "low_memory" => s.low_memory = b.unwrap_or(s.low_memory),
@@ -2654,6 +2683,7 @@ impl Browser {
                 "block_fingerprint" => s.block_fingerprint = b.unwrap_or(s.block_fingerprint),
                 "clear_cookies_on_exit" => s.clear_cookies_on_exit = b.unwrap_or(s.clear_cookies_on_exit),
                 "wall_dim" => s.wall_dim = n.unwrap_or(30).min(90) as u8,
+                "safe_sites" => s.safe_sites = b.unwrap_or(s.safe_sites),
                 "auto_update" => s.auto_update = b.unwrap_or(s.auto_update),
                 "block_popups" => s.block_popups = b.unwrap_or(s.block_popups),
                 "heap_mb" => {
@@ -2800,15 +2830,16 @@ impl Browser {
 
     // ---------------------------------------------------------- page events
 
-    fn on_url(&mut self, id: u64, u: String, from_page: bool) {
+    /// The page that is shown now, by the web engine's own word.
+    fn on_url(&mut self, id: u64, u: String) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         if self.tabs[i].discarded {
             return;
         }
-        let shown = if u.starts_with("data:") || u.starts_with("about:") { String::new() } else { u };
-        if from_page && (shown.is_empty() || host_of(&shown) != host_of(&self.tabs[i].url)) {
-            return; // pages may only update the address within their own site
+        if u.starts_with("chrome-error:") {
+            return; // the page that did not open keeps its address
         }
+        let shown = bridge::shown(&u);
         if self.tabs[i].url != shown {
             self.tabs[i].url = shown;
             if i == self.active {
@@ -2821,6 +2852,8 @@ impl Browser {
 
     fn on_title(&mut self, id: u64, title: String) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        // a page may set a title of any length, as often as it likes
+        let title: String = title.chars().take(300).collect();
         if self.tabs[i].discarded || self.tabs[i].title == title {
             return;
         }
@@ -2837,7 +2870,7 @@ impl Browser {
     }
 
     fn add_history(&mut self, url: &str, title: &str) {
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() > 4000 {
             return;
         }
         let t = now();
@@ -2862,6 +2895,10 @@ impl Browser {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         if self.tabs[i].discarded {
             return;
+        }
+        // an address that was opened but led to no page of its own (a download, no answer)
+        if let Ok(u) = self.tabs[i].webview.url() {
+            self.on_url(id, u);
         }
         if self.tabs[i].url.is_empty() {
             let _ = self.tabs[i]
@@ -2888,11 +2925,7 @@ impl Browser {
         }
         // extensions installed or enabled since this tab was created
         if self.tabs[i].baked_ext_ver != self.ext_ver && !self.tabs[i].incognito {
-            for e in &self.extensions {
-                if !self.settings.ext_off.contains(&e.id) {
-                    let _ = self.tabs[i].webview.evaluate_script(&ext_script(e));
-                }
-            }
+            self.extensions_into(&self.tabs[i]);
         }
     }
 
@@ -2901,6 +2934,18 @@ impl Browser {
             return;
         }
         self.fullscreen = on;
+        // A page that fills the screen can paint a browser with any address in it, so the first time
+        // the browser says whose page it is. The page cannot cover this.
+        let site = popups::site(&host_of(&self.tabs[self.active].url)).to_string();
+        self.fs_note = on && self.fs_seen.insert(site.clone());
+        if self.fs_note {
+            let p = self.proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(3500));
+                let _ = p.send_event(UserEvent::FsNoteOver);
+            });
+        }
+        let _ = self.ui.evaluate_script(&format!("rb.fs({})", if self.fs_note { json!(site) } else { Value::Null }));
         self.sync_window_fs();
         self.apply_layout();
     }
@@ -3114,7 +3159,7 @@ impl Browser {
             self.shelf_at = Instant::now();
             self.save_dls();
             self.push_state();
-        } else if self.dl_pushed.elapsed() > Duration::from_millis(200) {
+        } else if !self.minimized && self.dl_pushed.elapsed() > Duration::from_millis(1000) {
             self.dl_pushed = Instant::now();
             self.push_dl();
         }
@@ -3679,16 +3724,31 @@ impl Browser {
         }
     }
 
+    /// The engine's processes that may be slowed down or trimmed. Never the graphics process: it
+    /// holds the pictures that Windows' window manager waits for, and a graphics driver that is kept
+    /// waiting can take the whole screen down.
+    fn tame_pids(&mut self) -> Vec<u32> {
+        let all: Vec<Pid> = self.pids.iter().map(|p| Pid::from_u32(*p)).collect();
+        self.sys.refresh_processes_specifics(ProcessesToUpdate::Some(&all), false, ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet));
+        all.iter()
+            .filter(|p| {
+                let cmd: Vec<String> = self.sys.process(**p).map(|p| p.cmd().iter().map(|a| a.to_string_lossy().to_string()).collect()).unwrap_or_default();
+                !matches!(part_of(&cmd), "gpu" | "other")
+            })
+            .map(|p| p.as_u32())
+            .collect()
+    }
+
     fn tick_cpu(&mut self) {
         self.measure();
-        apply_cpu_limit(&self.pids, self.settings.cpu_limit);
+        apply_cpu_limit(&self.tame_pids(), self.settings.cpu_limit);
         self.cpu_applied = self.settings.cpu_limit;
     }
 
     fn run_gc(&mut self) {
         for t in &self.tabs {
             if !t.discarded {
-                let _ = t.webview.evaluate_script("try{window.gc&&window.gc()}catch(e){}");
+                let _ = t.webview.evaluate_script("window.__rbGc&&window.__rbGc()");
             }
         }
         self.last_gc = Instant::now();
@@ -3721,7 +3781,7 @@ impl Browser {
         }
 
         if self.settings.cpu_limit < 100 || self.cpu_applied < 100 {
-            apply_cpu_limit(&self.pids, self.settings.cpu_limit);
+            apply_cpu_limit(&self.tame_pids(), self.settings.cpu_limit);
             self.cpu_applied = self.settings.cpu_limit;
         }
 
@@ -3740,7 +3800,7 @@ impl Browser {
             if self.last_trim.elapsed() > Duration::from_secs(45)
                 && (self.over_ticks >= 3 || self.mem_mb * 10 > self.settings.ram_limit_mb as u64 * 11)
             {
-                trim_working_set(&self.pids);
+                trim_working_set(&self.tame_pids());
                 self.last_trim = Instant::now();
             }
             if self.over_ticks >= 3 {
@@ -3933,8 +3993,7 @@ impl Browser {
     fn on_event(&mut self, ev: UserEvent) {
         match ev {
             UserEvent::Ui(m) => self.handle_ui(&m),
-            UserEvent::Url(id, u) => self.on_url(id, u, false),
-            UserEvent::PageUrl(id, u) => self.on_url(id, u, true),
+            UserEvent::Url(id, u) => self.on_url(id, u),
             UserEvent::Title(id, t) => self.on_title(id, t),
             UserEvent::Fullscreen(id, on) => self.on_fullscreen(id, on),
             UserEvent::Home(id, raw) => self.on_home(id, &raw),
@@ -3957,10 +4016,19 @@ impl Browser {
                     self.push_state();
                 }
             }
-            UserEvent::PageKey(k) => self.handle_key(&k),
+            UserEvent::PageKey(id, k) => {
+                if self.tabs.get(self.active).is_some_and(|t| t.id == id) {
+                    self.handle_key(&k)
+                }
+            }
             UserEvent::NewTabFrom(id, u) => self.on_popup(id, u),
             UserEvent::NavStopped(id, u) => self.on_nav_stopped(id, u),
             UserEvent::PopupCheck => self.check_popups(),
+            UserEvent::FsNoteOver => {
+                self.fs_note = false;
+                let _ = self.ui.evaluate_script("rb.fs(null)");
+                self.apply_layout();
+            }
             UserEvent::Update(s) => self.on_update(s),
             UserEvent::Dl(i) => self.on_download(i),
             UserEvent::DlOffer(tab, o) => self.on_offer(tab, *o),
@@ -4046,11 +4114,15 @@ fn get_webview2() -> bool {
         if !b.starts_with(b"MZ") {
             return Err("Microsoft's website gave an unexpected answer.".into());
         }
-        let file = std::env::temp_dir().join("MicrosoftEdgeWebview2Setup.exe");
+        // a new folder: the setup would also load libraries that something else left beside it
+        let dir = std::env::temp_dir().join(format!("interust-{}", bridge::secret()));
+        fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let file = dir.join("MicrosoftEdgeWebview2Setup.exe");
         fs::write(&file, b).map_err(|e| e.to_string())?;
         // it shows its own progress window
         let done = std::process::Command::new(&file).arg("/install").status();
         let _ = fs::remove_file(&file);
+        let _ = fs::remove_dir(&dir);
         done.map_err(|e| e.to_string())?;
         wry::webview_version().map(|_| ()).map_err(|_| "The installation was not finished.".to_string())
     };
@@ -4062,6 +4134,9 @@ fn get_webview2() -> bool {
         }
     }
 }
+
+/// The toolbar's page has loaded.
+static UI_THERE: AtomicBool = AtomicBool::new(false);
 
 /// Given to the program when it starts itself anew.
 const AGAIN: &str = "--again";
@@ -4109,17 +4184,34 @@ fn start() -> wry::Result<()> {
             size: LogicalSize::new(size.width, size.height).into(),
         })
         .with_html(UI_HTML)
-        .with_ipc_handler(move |req| {
-            // sent just before a right-click menu opens, so it must not wait in the event queue
-            if let Some(m) = req.body().strip_prefix("ctx:") {
-                if let Ok(mut g) = ui_ctx.lock() {
-                    *g = serde_json::from_str(m).unwrap_or_default();
-                }
-                return;
-            }
-            let _ = ui_proxy.send_event(UserEvent::Ui(req.body().clone()));
-        })
+        // Once our own page is there, nothing else may ever open in this view: whatever is shown in
+        // it can steer the browser.
+        .with_navigation_handler(|u| !UI_THERE.load(Ordering::Relaxed) && bridge::is_own(&u))
+        .with_new_window_req_handler(|_| false)
         .build_as_child(&window)?;
+    wvext::no_drop(&ui);
+    wvext::on_failed(&ui, |what| {
+        let file = data_dir().join("engine-log.txt");
+        let old = fs::read_to_string(&file).unwrap_or_default();
+        let from = old.len().saturating_sub(8000);
+        let old = old.get(from..).unwrap_or("");
+        let (day, m) = system::local_now();
+        let _ = fs::write(&file, format!("{old}{day} {:02}:{:02} {} {what}\r\n", m / 60, m % 60, env!("CARGO_PKG_VERSION")));
+    });
+    wvext::on_message(&ui, move |source, m| {
+        if !bridge::is_own(source) {
+            return;
+        }
+        UI_THERE.store(true, Ordering::Relaxed);
+        // sent just before a right-click menu opens, so it must not wait in the event queue
+        if let Some(m) = m.strip_prefix("ctx:") {
+            if let Ok(mut g) = ui_ctx.lock() {
+                *g = serde_json::from_str(m).unwrap_or_default();
+            }
+            return;
+        }
+        let _ = ui_proxy.send_event(UserEvent::Ui(m.to_string()));
+    });
     let menu_proxy = proxy.clone();
     wvext::ui_menu(&ui, ctx, move |cmd| {
         let _ = menu_proxy.send_event(UserEvent::Ui(cmd));

@@ -39,6 +39,7 @@ fn ask(url: &str, key: &str, region: &str, to: &str, q: &[String]) -> Result<Vec
     let body = Value::Array(q.iter().map(|s| json!({ "Text": s })).collect()).to_string();
     let mut req = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(20))
+        .https_only(!cfg!(test)) // the user's key goes with it
         .build()
         .post(&format!("{url}?api-version=3.0&to={}", ms_code(to)))
         .set("Content-Type", "application/json; charset=UTF-8")
