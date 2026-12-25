@@ -60,6 +60,12 @@ fn clean(mut s: Site) -> Option<Site> {
     Some(s)
 }
 
+/// The user's picture for the background, as the pages make it: a data: URL of at most 3 MB.
+pub fn is_wallpaper(s: &str) -> bool {
+    let body = ["webp", "jpeg", "png"].iter().find_map(|k| s.strip_prefix(&format!("data:image/{k};base64,")));
+    s.len() <= 3_000_000 && body.is_some_and(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c)))
+}
+
 fn get(url: &str, max: u64) -> Option<(String, Vec<u8>)> {
     let r = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(12))

@@ -15,6 +15,20 @@ body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;ba
  radial-gradient(ellipse 34vw 95vh at 0 30%,color-mix(in srgb,var(--acc) 34.0%,transparent) 0%,color-mix(in srgb,var(--acc) 32.7%,transparent) 12.5%,color-mix(in srgb,var(--acc) 29.0%,transparent) 25%,color-mix(in srgb,var(--acc) 23.5%,transparent) 37.5%,color-mix(in srgb,var(--acc) 17.0%,transparent) 50%,color-mix(in srgb,var(--acc) 10.5%,transparent) 62.5%,color-mix(in srgb,var(--acc) 5.0%,transparent) 75%,color-mix(in srgb,var(--acc) 1.3%,transparent) 87.5%,color-mix(in srgb,var(--acc) 0.0%,transparent) 100%),
  radial-gradient(ellipse 52vw 34vh at 0 0,color-mix(in srgb,var(--acc) 22.0%,transparent) 0%,color-mix(in srgb,var(--acc) 21.2%,transparent) 12.5%,color-mix(in srgb,var(--acc) 18.8%,transparent) 25%,color-mix(in srgb,var(--acc) 15.2%,transparent) 37.5%,color-mix(in srgb,var(--acc) 11.0%,transparent) 50%,color-mix(in srgb,var(--acc) 6.8%,transparent) 62.5%,color-mix(in srgb,var(--acc) 3.2%,transparent) 75%,color-mix(in srgb,var(--acc) 0.8%,transparent) 87.5%,color-mix(in srgb,var(--acc) 0.0%,transparent) 100%),
  radial-gradient(ellipse 42vw 62vh at 100% 100%,color-mix(in srgb,var(--glow2) 34.0%,transparent) 0%,color-mix(in srgb,var(--glow2) 32.7%,transparent) 12.5%,color-mix(in srgb,var(--glow2) 29.0%,transparent) 25%,color-mix(in srgb,var(--glow2) 23.5%,transparent) 37.5%,color-mix(in srgb,var(--glow2) 17.0%,transparent) 50%,color-mix(in srgb,var(--glow2) 10.5%,transparent) 62.5%,color-mix(in srgb,var(--glow2) 5.0%,transparent) 75%,color-mix(in srgb,var(--glow2) 1.3%,transparent) 87.5%,color-mix(in srgb,var(--glow2) 0.0%,transparent) 100%)}
+/* the user's own picture: it takes the place of the fade, under a layer of the theme's background */
+#wall{position:fixed;inset:0;z-index:-2;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .25s;pointer-events:none}
+#wall.on{opacity:1}
+body.wall::before{background:var(--bg);opacity:var(--dim,.3)}
+body.wall h1{text-shadow:0 1px 14px color-mix(in srgb,var(--bg) 75%,transparent)}
+body.wall .note,body.wall #tip{color:var(--text);background:color-mix(in srgb,var(--panel) 85%,transparent);padding:6px 14px;border-radius:14px}
+body.wall #tip{margin:-10px 0 0}
+.wb{display:none;gap:8px;margin-top:-10px;flex-wrap:wrap;justify-content:center}
+.edit .wb{display:flex}
+.wb button,body.wall #cust{border:0;border-radius:14px;padding:8px 14px;background:var(--panel2);color:var(--text);font-size:13px;cursor:pointer}
+.edit.wall #cust{background:var(--acc);color:var(--acct)}
+.wb button:hover{color:var(--acc)}
+#werr{color:#f28b82;font-size:12px}
+#werr:empty{display:none}
 main{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:26px;padding:24px}
 h1{margin:0;font-size:52px;font-weight:700;letter-spacing:-1px}
 h1 span{color:var(--acc)}
@@ -54,12 +68,14 @@ dialog input:focus{border-color:var(--acc)}
 .bt{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}
 .bt button,#file{border:0;border-radius:9px;height:36px;padding:0 16px;background:var(--panel2);color:var(--text);font-size:13px;cursor:pointer}
 #save{background:var(--acc)!important;color:var(--acct)!important;font-weight:600}
-</style></head><body><main>
+</style></head><body><img id="wall" alt=""><main>
 <h1>Inte<span>rust</span></h1>
 __NOTE__
 <input id="q" placeholder="Search the web or enter an address" autofocus spellcheck="false">
 <div id="links"></div>
 <div id="tip">Click a site to change it. Drag to reorder.</div>
+<div class="wb"><button id="wset">Choose wallpaper</button><button id="wdel">Remove wallpaper</button></div>
+<div id="werr"></div>
 <button id="cust">Customize</button>
 </main>
 <dialog id="dlg"><h2 id="dt"></h2>
@@ -121,7 +137,7 @@ function open(i){
 }
 $('fk').onchange=()=>{const s=S[cur];pic=s&&s.kind===$('fk').value?s.img:'';preview()};
 ['fn','fu','ft','fc'].forEach(i=>$(i).oninput=preview);
-$('cust').onclick=()=>{edit=!edit;draw()};
+$('cust').onclick=()=>{edit=!edit;$('werr').textContent='';draw()};
 $('cancel').onclick=()=>$('dlg').close();
 $('file').onclick=()=>{
   const f=document.createElement('input');f.type='file';f.accept='image/*';
@@ -144,4 +160,35 @@ $('save').onclick=()=>{
   $('dlg').close();send()};
 $('dlg').onkeydown=e=>{if(e.key==='Enter'&&e.target.type==='text'){e.preventDefault();$('save').click()}};
 draw();
+/* ---- wallpaper ---- */
+/* a picture from the computer, made no larger than the screen needs, so that it stays light */
+function wallFile(done,fail){
+  const f=document.createElement('input');f.type='file';f.accept='image/*';
+  f.onchange=()=>{if(!f.files[0])return;const im=new Image(),u=URL.createObjectURL(f.files[0]);
+    im.onerror=()=>{URL.revokeObjectURL(u);fail('That file is not a picture this browser can open.')};
+    im.onload=()=>{
+      const w=im.naturalWidth,h=im.naturalHeight,d=window.devicePixelRatio||1;
+      if(!w||!h)return im.onerror();
+      const z=Math.min(1,Math.max(screen.width*d/w,screen.height*d/h),Math.sqrt(2560*1600/(w*h)));
+      const c=document.createElement('canvas');c.width=Math.max(1,Math.round(w*z));c.height=Math.max(1,Math.round(h*z));
+      const x=c.getContext('2d');x.imageSmoothingQuality='high';x.drawImage(im,0,0,c.width,c.height);
+      let q=.85,o;do{o=c.toDataURL('image/webp',q);q-=.15}while(o.length>2800000&&q>.2);
+      c.width=c.height=0;im.onerror=null;im.src='';URL.revokeObjectURL(u);
+      o.length>3000000?fail('That picture is too large.'):done(o)};
+    im.src=u};
+  f.click()}
+let wurl='';
+/* data: the picture, '' for none, null for no change; dim: how much of the theme's colour lies over it, in % */
+window.__rbWall=async(data,dim)=>{
+  document.body.style.setProperty('--dim',dim/100);
+  if(data===null)return;
+  const w=$('wall');let u='';
+  if(data)try{u=URL.createObjectURL(await(await fetch(data)).blob());const t=new Image();t.src=u;await t.decode()}catch(e){u=''}
+  if(wurl)URL.revokeObjectURL(wurl);wurl=u;
+  if(u)w.src=u;else w.removeAttribute('src');
+  w.classList.toggle('on',!!u);document.body.classList.toggle('wall',!!u);$('wdel').hidden=!u;$('wset').textContent=u?'Change wallpaper':'Choose wallpaper'};
+$('wdel').hidden=true;
+$('wset').onclick=()=>wallFile(d=>{$('werr').textContent='';window.ipc.postMessage('home:wall='+d)},m=>{$('werr').textContent=m});
+$('wdel').onclick=()=>window.ipc.postMessage('home:wall=');
+window.ipc.postMessage('home:wall?');
 </script></body></html>

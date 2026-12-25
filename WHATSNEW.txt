@@ -1,3 +1,6 @@
+0.16.0
+- Your own wallpaper behind the home page: open a new tab, press Customize, then Choose wallpaper. It is also in Settings, under Appearance.
+
 0.15.0
 - Interust can now update itself. A note at the top says when a new version is ready.
 - Updates have their own part in Settings, with a switch and a Check now button.

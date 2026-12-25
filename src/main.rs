@@ -102,6 +102,9 @@ struct Settings {
     clear_cookies_on_exit: bool,
     block_popups: bool,
     auto_update: bool,
+    /// the picture itself is in wallpaper.txt
+    wallpaper: bool,
+    wall_dim: u8,
     /// sites that may open popups
     popup_sites: Vec<String>,
     shield_off_hosts: Vec<String>,
@@ -162,6 +165,8 @@ impl Default for Settings {
             clear_cookies_on_exit: false,
             block_popups: true,
             auto_update: true,
+            wallpaper: false,
+            wall_dim: 30,
             popup_sites: Vec::new(),
             shield_off_hosts: Vec::new(),
             translate: 1,
@@ -2106,6 +2111,7 @@ impl Browser {
             }
             "restart" => self.restart(),
             "update_check" => self.check_update(),
+            "wallpaper" => self.set_wallpaper(v["img"].as_str().unwrap_or("")),
             "hide" => {
                 self.ui_hidden = !self.ui_hidden;
                 self.panel = None;
@@ -2296,9 +2302,47 @@ impl Browser {
         if !self.tabs.iter().any(|t| t.id == id && t.url.is_empty()) {
             return;
         }
+        if raw == "wall?" {
+            // read from the disk each time, so that the picture takes no memory in between
+            return self.show_wallpaper(Some(id), false);
+        }
+        if let Some(img) = raw.strip_prefix("wall=") {
+            return self.set_wallpaper(img);
+        }
         if let Some(l) = homepage::parse(raw) {
             self.home = l;
             self.home_changed();
+        }
+    }
+
+    fn set_wallpaper(&mut self, img: &str) {
+        let file = data_dir().join("wallpaper.txt");
+        if img.is_empty() {
+            let _ = fs::remove_file(file);
+        } else if !homepage::is_wallpaper(img) || fs::write(file, img).is_err() {
+            return;
+        }
+        self.settings.wallpaper = !img.is_empty();
+        save_json("settings.json", &self.settings);
+        self.show_wallpaper(None, false);
+        self.push_state();
+    }
+
+    /// For one home page, or for all that are open.
+    fn show_wallpaper(&self, tab: Option<u64>, only_dim: bool) {
+        let img = if only_dim {
+            Value::Null
+        } else if self.settings.wallpaper {
+            json!(fs::read_to_string(data_dir().join("wallpaper.txt")).ok().filter(|s| homepage::is_wallpaper(s)).unwrap_or_default())
+        } else {
+            if tab.is_some() {
+                return; // it has none to begin with
+            }
+            json!("")
+        };
+        let js = format!("window.__rbWall&&window.__rbWall({img},{})", self.settings.wall_dim);
+        for t in self.tabs.iter().filter(|t| t.url.is_empty() && !t.discarded && tab.map_or(true, |id| id == t.id)) {
+            let _ = t.webview.evaluate_script(&js);
         }
     }
 
@@ -2609,6 +2653,7 @@ impl Browser {
                 "block_trackers" => s.block_trackers = b.unwrap_or(s.block_trackers),
                 "block_fingerprint" => s.block_fingerprint = b.unwrap_or(s.block_fingerprint),
                 "clear_cookies_on_exit" => s.clear_cookies_on_exit = b.unwrap_or(s.clear_cookies_on_exit),
+                "wall_dim" => s.wall_dim = n.unwrap_or(30).min(90) as u8,
                 "auto_update" => s.auto_update = b.unwrap_or(s.auto_update),
                 "block_popups" => s.block_popups = b.unwrap_or(s.block_popups),
                 "heap_mb" => {
@@ -2671,6 +2716,9 @@ impl Browser {
             } else {
                 let _ = fs::remove_file(data_dir().join("session.json"));
             }
+        }
+        if k == "wall_dim" {
+            self.show_wallpaper(None, true);
         }
         if k == "theme" {
             // new tab pages that are already open

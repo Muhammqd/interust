@@ -9,6 +9,8 @@
   function send(m) { try { window.ipc.postMessage(m); } catch (e) {} }
   var isTop = false;
   try { isTop = (window.top === window); } catch (e) {}
+  // the home page: not from a website, so nothing there needs hiding (and its pictures stay clean)
+  var ownPage = isTop && !/^(https?|chrome-extension):$/.test(location.protocol);
   var host = location.hostname;
   var isYT = /(^|\.)(youtube\.com|youtube-nocookie\.com)$/.test(host);
   // Google/YouTube pages check the browser closely (bot and ad-blocker detection), so the
@@ -435,7 +437,7 @@
   }
 
   // ---- shields: fingerprint protection ----
-  if (on() && C.fp && !compat) {
+  if (on() && (C.fp && !ownPage) && !compat) {
     var seed = (C.seed | 0) || 1234567;
     var rnd = function () { seed = (seed * 1664525 + 1013904223) | 0; return (seed >>> 0) / 4294967296; };
     var def = function (o, p, v) { try { Object.defineProperty(o, p, { get: function () { return v; }, configurable: true }); } catch (e) {} };

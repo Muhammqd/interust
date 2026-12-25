@@ -252,3 +252,12 @@ Bookmarks bar, tab search, reader mode, sync, password manager, real network-lev
 - Tested: update.rs against a small server (wrong key, changed file, older version, no internet); a whole update from
   0.15 to 0.16 in Wine with the real setup script and a stand-in for the browser; publish.ps1 against a pretend
   GitHub. Not run yet: the workflow on GitHub, and an update of the real browser on Windows.
+
+## Version 0.16: wallpaper
+
+- Home page > Customize > Choose wallpaper, or Settings > Appearance. `wallFile` (the same lines in start.html and ui.html)
+  shrinks the picture to the size of the screen (at most 2560x1600) and makes a WebP data: URL.
+- Kept in `wallpaper.txt` in the data folder, checked by `homepage::is_wallpaper`. The home page asks for it with
+  `home:wall?` and gets `__rbWall(data, dim)`; Rust keeps no copy. The page turns it into a blob. A picture for a
+  1920x1080 screen takes about 8 to 10 MB while a home page is open, nothing on websites.
+- `ownPage` in page.js: no fingerprint noise on the home page, it made speckles in the wallpaper.

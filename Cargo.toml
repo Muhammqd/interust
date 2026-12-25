@@ -1,6 +1,6 @@
 [package]
 name = "interust"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2021"
 # Mister Download Manager's engine is part of the program, so all of it is under its licence.
 license = "GPL-3.0-or-later"
