@@ -1,0 +1,10 @@
+0.15.0
+- Interust can now update itself. A note at the top says when a new version is ready.
+- Updates have their own part in Settings, with a switch and a Check now button.
+
+0.14.0
+- Blocks popups and redirects to ads when you click something on a website.
+
+0.13.0
+- Tabs can stay open next to the clock, or come back the next time.
+- Dark scroll bars everywhere.

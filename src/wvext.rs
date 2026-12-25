@@ -1,0 +1,573 @@
+//! WebView2 features that wry does not expose: the native right-click menu, download
+//! progress/pause/cancel, and muting. Everything runs on the UI thread.
+//!
+//! A menu is JSON: `[["Label", {command}], "-", ["Submenu", [ ...items ]]]`. A chosen command is
+//! handed to the callback as text and handled like any toolbar command.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+/// What a download looks like right now.
+#[derive(Debug, Clone, Default)]
+pub struct DlInfo {
+    pub id: u64,
+    pub url: String,
+    pub path: String,
+    pub got: i64,
+    /// 0 when the server does not say
+    pub total: i64,
+    /// downloading, paused, waiting (tries again by itself), done, failed or canceled
+    pub state: &'static str,
+    pub can_resume: bool,
+    pub incog: bool,
+    /// from the download helper, not WebView2
+    pub engine: bool,
+    pub note: String,
+    /// its address no longer works
+    pub new_link: bool,
+}
+
+/// A download that the helper may take over from WebView2.
+#[derive(Debug, Clone, Default)]
+pub struct Offer {
+    pub op: u64,
+    pub url: String,
+    pub path: String,
+    pub total: i64,
+    pub mime: String,
+    pub page: String,
+    pub agent: String,
+    pub cookies: Vec<crate::dlhelper::Cookie>,
+}
+
+/// What was right-clicked in a page.
+#[derive(Default)]
+pub struct Target {
+    pub page: String,
+    pub link: String,
+    pub selection: String,
+    pub image: String,
+    pub editable: bool,
+}
+
+/// A free file name in the chosen folder: `a.pdf`, then `a (1).pdf`, ... None if the folder is
+/// gone (e.g. an unplugged USB drive), so the download falls back to the Downloads folder.
+fn target_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || !dir.is_dir() {
+        return None;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    (0..1000)
+        .map(|n| if n == 0 { name.to_string() } else { format!("{stem} ({n}){ext}") })
+        .find(|f| !dir.join(f).exists() && !dir.join(format!("{f}.crdownload")).exists())
+        .map(|f| dir.join(f))
+}
+
+fn short(s: &str, n: usize) -> String {
+    let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > n {
+        format!("{}\u{2026}", one.chars().take(n).collect::<String>().trim_end())
+    } else {
+        one
+    }
+}
+
+/// Our items for a page's right-click menu; WebView2's own items follow them.
+pub fn page_items(t: &Target, incognito: bool) -> Vec<Value> {
+    let web = |u: &str| u.starts_with("http://") || u.starts_with("https://");
+    let mut v = Vec::new();
+    if web(&t.link) {
+        v.push(json!(["Open link in new tab", {"c": "open_tab", "url": t.link, "incog": incognito}]));
+        if !incognito {
+            v.push(json!(["Open link in incognito tab", {"c": "open_tab", "url": t.link, "incog": true}]));
+            v.push(json!(["Bookmark link", {"c": "bookmark_url", "url": t.link}]));
+        }
+        v.push(json!("-"));
+    }
+    if web(&t.image) {
+        v.push(json!(["Open image in new tab", {"c": "open_tab", "url": t.image, "incog": incognito}]));
+        v.push(json!(["Search image with Google Lens", {"c": "lens", "url": t.image, "incog": incognito}]));
+        v.push(json!("-"));
+    }
+    let sel: String = t.selection.trim().chars().take(1500).collect();
+    if !sel.is_empty() {
+        v.push(json!([format!("Search for \"{}\"", short(&sel, 28)), {"c": "search_text", "q": sel, "incog": incognito}]));
+        v.push(json!(["Translate selection", {"c": "translate_text", "q": sel, "incog": incognito}]));
+        v.push(json!("-"));
+    }
+    if v.is_empty() && !t.editable && web(&t.page) {
+        v.push(json!(["Bookmark this page", {"c": "bookmark_url", "url": t.page}]));
+        v.push(json!(["Add to home page", {"c": "home_add"}]));
+        v.push(json!(["Translate this page", {"c": "translate"}]));
+        if !incognito {
+            v.push(json!(["Open in incognito tab", {"c": "open_tab", "url": t.page, "incog": true}]));
+            v.push(json!("-"));
+            v.push(json!(["Download links on this page\u{2026}", {"c": "grab", "what": "links"}]));
+            v.push(json!(["Download pictures on this page\u{2026}", {"c": "grab", "what": "images"}]));
+        }
+        v.push(json!("-"));
+    }
+    v
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use serde_json::Value;
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use webview2_com::{
+        take_pwstr, BytesReceivedChangedEventHandler, ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
+        DownloadStartingEventHandler, GetCookiesCompletedHandler, StateChangedEventHandler,
+    };
+    use windows::core::{Interface, Result, HSTRING, PWSTR};
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::System::Com::IStream;
+    use windows::Win32::System::WinRT::EventRegistrationToken;
+    use wry::{WebView, WebViewExtWindows};
+
+    use super::{page_items, target_path, DlInfo, Offer, Target};
+    use crate::dlhelper::Cookie;
+    use crate::sorting::Dirs;
+
+    type Pick = Rc<dyn Fn(String)>;
+
+    fn text(f: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
+        let mut p = PWSTR::null();
+        match f(&mut p) {
+            Ok(()) if !p.is_null() => take_pwstr(p),
+            _ => String::new(),
+        }
+    }
+    fn flag(f: impl FnOnce(*mut BOOL) -> Result<()>) -> bool {
+        let mut b = BOOL::default();
+        f(&mut b).is_ok() && b.as_bool()
+    }
+
+    // ---- right-click menu
+
+    fn build(env: &ICoreWebView2Environment9, items: &[Value], to: &ICoreWebView2ContextMenuItemCollection, pick: &Pick) -> Result<()> {
+        for (i, it) in items.iter().enumerate() {
+            let label = it[0].as_str().unwrap_or("").replace('&', "&&");
+            let kind = if it.is_string() {
+                COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR
+            } else if it[1].is_array() {
+                COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU
+            } else {
+                COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND
+            };
+            unsafe {
+                let m = env.CreateContextMenuItem(&HSTRING::from(label), None::<&IStream>, kind)?;
+                if let Some(sub) = it[1].as_array() {
+                    build(env, sub, &m.Children()?, pick)?;
+                } else if !it.is_string() {
+                    let (pick, cmd) = (pick.clone(), it[1].to_string());
+                    m.add_CustomItemSelected(
+                        &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                            pick(cmd.clone());
+                            Ok(())
+                        })),
+                        &mut EventRegistrationToken::default(),
+                    )?;
+                }
+                to.InsertValueAtIndex(i as u32, &m)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn on_menu(
+        wv: &WebView,
+        f: impl Fn(&ICoreWebView2Environment9, &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> + 'static,
+    ) -> Result<()> {
+        unsafe {
+            let core = wv.controller().CoreWebView2()?;
+            let env: ICoreWebView2Environment9 = core.cast::<ICoreWebView2_2>()?.Environment()?.cast()?;
+            core.cast::<ICoreWebView2_11>()?.add_ContextMenuRequested(
+                &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| match args {
+                    Some(a) => f(&env, &a),
+                    None => Ok(()),
+                })),
+                &mut EventRegistrationToken::default(),
+            )
+        }
+    }
+
+    pub fn page_menu(wv: &WebView, incognito: bool, pick: impl Fn(String) + 'static) {
+        let pick: Pick = Rc::new(pick);
+        let _ = on_menu(wv, move |env, args| unsafe {
+            let (t, list) = (args.ContextMenuTarget()?, args.MenuItems()?);
+            let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND::default();
+            t.Kind(&mut kind)?;
+            let target = Target {
+                page: text(|p| t.PageUri(p)),
+                link: if flag(|b| t.HasLinkUri(b)) { text(|p| t.LinkUri(p)) } else { String::new() },
+                selection: if flag(|b| t.HasSelection(b)) { text(|p| t.SelectionText(p)) } else { String::new() },
+                image: if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE { text(|p| t.SourceUri(p)) } else { String::new() },
+                editable: flag(|b| t.IsEditable(b)),
+            };
+            // ours says "new tab" and works the same
+            let mut n = 0;
+            list.Count(&mut n)?;
+            for i in (0..n).rev() {
+                let item = list.GetValueAtIndex(i)?;
+                if text(|p| item.Name(p)) == "openLinkInNewWindow" {
+                    list.RemoveValueAtIndex(i)?;
+                }
+            }
+            build(env, &page_items(&target, incognito), &list, &pick)
+        });
+    }
+
+    /// The toolbar view: `menu` holds the items for what was right-clicked there, set by its page.
+    /// Text boxes keep cut/copy/paste; everything else has no default menu.
+    pub fn ui_menu(wv: &WebView, menu: Arc<Mutex<Vec<Value>>>, pick: impl Fn(String) + 'static) {
+        let pick: Pick = Rc::new(pick);
+        let _ = on_menu(wv, move |env, args| unsafe {
+            let t = args.ContextMenuTarget()?;
+            if flag(|b| t.IsEditable(b)) {
+                return Ok(());
+            }
+            let list = args.MenuItems()?;
+            let mut n = 0;
+            list.Count(&mut n)?;
+            for i in (0..n).rev() {
+                list.RemoveValueAtIndex(i)?;
+            }
+            let items = menu.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+            if items.is_empty() {
+                return args.SetHandled(true);
+            }
+            build(env, &items, &list, &pick)
+        });
+    }
+
+    pub fn set_muted(wv: &WebView, on: bool) {
+        let _ = unsafe { wv.controller().CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_8>()).and_then(|c| c.SetIsMuted(on)) };
+    }
+
+    /// Low while nobody looks at the page: the engine drops caches and memory it can do without.
+    /// Scripts, sound and downloads go on.
+    pub fn set_low(wv: &WebView, on: bool) {
+        let level = if on { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
+        let _ = unsafe { wv.controller().CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_19>()).and_then(|c| c.SetMemoryUsageTargetLevel(level)) };
+    }
+
+    // ---- downloads
+
+    struct Op {
+        op: ICoreWebView2DownloadOperation,
+        incog: bool,
+        tell: Rc<dyn Fn(DlInfo)>,
+    }
+    thread_local! {
+        static OPS: RefCell<HashMap<u64, Rc<Op>>> = RefCell::new(HashMap::new());
+        static DIRS: RefCell<Dirs> = RefCell::default();
+        /// Smallest file offered to the helper; 0 = none.
+        static FAST_MIN: Cell<i64> = const { Cell::new(0) };
+        static NEXT: Cell<u64> = const { Cell::new(1) };
+    }
+
+    pub fn set_download_dirs(dirs: Dirs) {
+        DIRS.with(|d| *d.borrow_mut() = dirs);
+    }
+    /// The normal Downloads folder.
+    pub fn default_dir(wv: &WebView) -> PathBuf {
+        let p = text(|p| unsafe {
+            wv.controller().CoreWebView2()?.cast::<ICoreWebView2_13>()?.Profile()?.DefaultDownloadFolderPath(p)
+        });
+        if !p.is_empty() {
+            return p.into();
+        }
+        PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Downloads")
+    }
+    pub fn new_id() -> u64 {
+        NEXT.with(|n| n.replace(n.get() + 1))
+    }
+
+    pub fn set_fast_min(bytes: i64) {
+        FAST_MIN.with(|m| m.set(bytes));
+    }
+    /// Numbers for new downloads start here (after those kept from the last run).
+    pub fn first_id(id: u64) {
+        NEXT.with(|n| n.set(id.max(1)));
+    }
+
+    /// The helper has the file: end WebView2's own download of it, unseen. False when that is
+    /// already over (finished or cancelled).
+    pub fn give_up(id: u64) -> bool {
+        let Some(o) = OPS.with(|m| m.borrow_mut().remove(&id)) else { return false };
+        let _ = unsafe { o.op.Cancel() };
+        true
+    }
+
+    fn agent_of(core: &ICoreWebView2) -> String {
+        match unsafe { core.Settings().and_then(|s| s.cast::<ICoreWebView2Settings2>()) } {
+            Ok(s) => text(|p| unsafe { s.UserAgent(p) }),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// The browser's cookies for `url`, sign-ins included. `done` always runs.
+    fn cookies_of(core: &ICoreWebView2, url: &str, done: impl FnOnce(Vec<Cookie>) + 'static) {
+        let done = Rc::new(Cell::new(Some(done)));
+        let d = done.clone();
+        let h = GetCookiesCompletedHandler::create(Box::new(move |_, list| {
+            let mut out = Vec::new();
+            let mut n = 0;
+            if let Some(l) = list {
+                unsafe {
+                    let _ = l.Count(&mut n);
+                    for c in (0..n).filter_map(|i| l.GetValueAtIndex(i).ok()) {
+                        let mut e = 0f64;
+                        let _ = c.Expires(&mut e);
+                        out.push(Cookie {
+                            name: text(|p| c.Name(p)),
+                            value: text(|p| c.Value(p)),
+                            domain: text(|p| c.Domain(p)),
+                            path: text(|p| c.Path(p)),
+                            secure: flag(|b| c.IsSecure(b)),
+                            expires: (!flag(|b| c.IsSession(b))).then_some(e),
+                        });
+                    }
+                }
+            }
+            if let Some(f) = d.take() {
+                f(out);
+            }
+            Ok(())
+        }));
+        let r = unsafe {
+            core.cast::<ICoreWebView2_2>()
+                .and_then(|c| c.CookieManager())
+                .and_then(|m| m.GetCookies(&HSTRING::from(url), &h))
+        };
+        if let (Err(_), Some(f)) = (r, done.take()) {
+            f(Vec::new());
+        }
+    }
+
+    /// Cookies and user agent for going on with a download.
+    pub fn identity(wv: &WebView, url: &str, done: impl FnOnce(Vec<Cookie>, String) + 'static) {
+        match unsafe { wv.controller().CoreWebView2() } {
+            Ok(core) => {
+                let agent = agent_of(&core);
+                cookies_of(&core, url, move |c| done(c, agent));
+            }
+            Err(_) => done(Vec::new(), String::new()),
+        }
+    }
+
+    fn report(id: u64) {
+        let Some(o) = OPS.with(|m| m.borrow().get(&id).cloned()) else { return };
+        let (mut got, mut total) = (0i64, 0i64);
+        let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+        let mut why = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+        unsafe {
+            let _ = o.op.BytesReceived(&mut got);
+            let _ = o.op.TotalBytesToReceive(&mut total);
+            let _ = o.op.State(&mut st);
+            let _ = o.op.InterruptReason(&mut why);
+        }
+        let state = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+            "done"
+        } else if st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+            "downloading"
+        } else if why == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
+            "paused"
+        } else if why == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+            "canceled"
+        } else {
+            "failed"
+        };
+        let info = DlInfo {
+            id,
+            url: text(|p| unsafe { o.op.Uri(p) }),
+            path: text(|p| unsafe { o.op.ResultFilePath(p) }),
+            got,
+            total: total.max(0),
+            state,
+            can_resume: flag(|b| unsafe { o.op.CanResume(b) }),
+            incog: o.incog,
+            ..Default::default()
+        };
+        if state == "done" || state == "canceled" {
+            OPS.with(|m| m.borrow_mut().remove(&id));
+        }
+        (o.tell)(info);
+    }
+
+    pub fn watch_downloads(
+        wv: &WebView,
+        incog: bool,
+        tell: impl Fn(DlInfo) + 'static,
+        offer: impl Fn(Offer) + 'static,
+    ) {
+        let tell: Rc<dyn Fn(DlInfo)> = Rc::new(tell);
+        let offer = Rc::new(offer);
+        let start = DownloadStartingEventHandler::create(Box::new(move |core, args| {
+            let Some(args) = args else { return Ok(()) };
+            let id = new_id();
+            unsafe {
+                let op = args.DownloadOperation()?;
+                args.SetHandled(true)?; // no WebView2 pop-up, the browser shows its own bar
+                let suggested = PathBuf::from(text(|p| args.ResultFilePath(p)));
+                if let (Some(name), Some(normal)) = (suggested.file_name(), suggested.parent()) {
+                    let name = name.to_string_lossy();
+                    let dir = DIRS.with(|d| d.borrow().folder(&name, &text(|p| op.MimeType(p)), normal));
+                    if dir != normal {
+                        if let Some(p) = target_path(&dir, &name) {
+                            args.SetResultFilePath(&HSTRING::from(p.as_os_str()))?;
+                        }
+                    }
+                }
+                OPS.with(|m| m.borrow_mut().insert(id, Rc::new(Op { op: op.clone(), incog, tell: tell.clone() })));
+                let last = Cell::new(Instant::now());
+                op.add_BytesReceivedChanged(
+                    &BytesReceivedChangedEventHandler::create(Box::new(move |_, _| {
+                        if last.get().elapsed() > Duration::from_millis(250) {
+                            last.set(Instant::now());
+                            report(id);
+                        }
+                        Ok(())
+                    })),
+                    &mut EventRegistrationToken::default(),
+                )?;
+                op.add_StateChanged(
+                    &StateChangedEventHandler::create(Box::new(move |_, _| {
+                        report(id);
+                        Ok(())
+                    })),
+                    &mut EventRegistrationToken::default(),
+                )?;
+            }
+            report(id);
+            // Big files with a plain address go to the helper. WebView2 goes on until it has proved
+            // that it can fetch the file, so nothing is lost when it cannot.
+            let min = FAST_MIN.with(Cell::get);
+            let (mut total, mut mime, mut url) = (0i64, String::new(), String::new());
+            if let Some(o) = OPS.with(|m| m.borrow().get(&id).cloned()) {
+                let _ = unsafe { o.op.TotalBytesToReceive(&mut total) };
+                mime = text(|p| unsafe { o.op.MimeType(p) });
+                url = text(|p| unsafe { o.op.Uri(p) });
+            }
+            let web = url.starts_with("https://") || url.starts_with("http://");
+            if let (Some(core), true) = (core, web && !incog && min > 0 && total >= min) {
+                let mut o = Offer {
+                    op: id,
+                    path: text(|p| unsafe { args.ResultFilePath(p) }),
+                    total,
+                    mime,
+                    page: text(|p| unsafe { core.Source(p) }),
+                    agent: agent_of(&core),
+                    url: url.clone(),
+                    cookies: Vec::new(),
+                };
+                let offer = offer.clone();
+                cookies_of(&core, &url, move |c| {
+                    o.cookies = c;
+                    offer(o);
+                });
+            }
+            Ok(())
+        }));
+        let _ = unsafe {
+            wv.controller()
+                .CoreWebView2()
+                .and_then(|c| c.cast::<ICoreWebView2_4>())
+                .and_then(|c| c.add_DownloadStarting(&start, &mut EventRegistrationToken::default()))
+        };
+    }
+
+    /// `what`: pause, resume or cancel.
+    pub fn control(id: u64, what: &str) {
+        let Some(o) = OPS.with(|m| m.borrow().get(&id).cloned()) else { return };
+        let _ = unsafe {
+            match what {
+                "pause" => o.op.Pause(),
+                "resume" => o.op.Resume(),
+                "cancel" => o.op.Cancel(),
+                _ => Ok(()),
+            }
+        };
+        report(id);
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::{DlInfo, Offer};
+    use crate::dlhelper::Cookie;
+    use crate::sorting::Dirs;
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+    use wry::WebView;
+    pub fn page_menu(_: &WebView, _: bool, _: impl Fn(String) + 'static) {}
+    pub fn ui_menu(_: &WebView, _: Arc<Mutex<Vec<Value>>>, _: impl Fn(String) + 'static) {}
+    pub fn set_muted(_: &WebView, _: bool) {}
+    pub fn set_low(_: &WebView, _: bool) {}
+    pub fn watch_downloads(_: &WebView, _: bool, _: impl Fn(DlInfo) + 'static, _: impl Fn(Offer) + 'static) {}
+    pub fn set_fast_min(_: i64) {}
+    pub fn first_id(_: u64) {}
+    pub fn give_up(_: u64) -> bool {
+        false
+    }
+    pub fn identity(_: &WebView, _: &str, done: impl FnOnce(Vec<Cookie>, String) + 'static) {
+        done(Vec::new(), String::new());
+    }
+    pub fn control(_: u64, _: &str) {}
+    pub fn set_download_dirs(_: Dirs) {}
+    pub fn default_dir(_: &WebView) -> std::path::PathBuf {
+        std::path::PathBuf::new()
+    }
+    pub fn new_id() -> u64 {
+        0
+    }
+}
+
+pub use imp::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_free_names() {
+        let d = std::env::temp_dir().join(format!("rb-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = |n: &str| target_path(&d, n).map(|p| p.file_name().unwrap().to_string_lossy().to_string());
+        assert_eq!(f("وانە.pdf").unwrap(), "وانە.pdf");
+        std::fs::write(d.join("a.pdf"), "").unwrap();
+        std::fs::write(d.join("a (1).pdf.crdownload"), "").unwrap();
+        std::fs::write(d.join("noext"), "").unwrap();
+        assert_eq!((f("a.pdf").unwrap().as_str(), f("noext").unwrap().as_str()), ("a (2).pdf", "noext (1)"));
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(f("a.pdf"), None);
+    }
+
+    fn labels(t: Target, incog: bool) -> String {
+        page_items(&t, incog).iter().map(|v| v[0].as_str().unwrap_or("-").to_string()).collect::<Vec<_>>().join("|")
+    }
+
+    #[test]
+    fn items_fit_the_target() {
+        let page = || Target { page: "https://a.com/".into(), ..Default::default() };
+        assert_eq!(labels(page(), false), "Bookmark this page|Add to home page|Translate this page|Open in incognito tab|-|Download links on this page\u{2026}|Download pictures on this page\u{2026}|-");
+        assert_eq!(labels(Target { editable: true, ..page() }, false), "");
+        assert_eq!(labels(Target { link: "javascript:x".into(), page: "about:blank".into(), ..Default::default() }, false), "");
+        assert_eq!(labels(Target { link: "https://b.com".into(), ..page() }, true), "Open link in new tab|-");
+        assert_eq!(
+            labels(Target { selection: "a  long\nselected text that goes on and on".into(), ..page() }, false),
+            "Search for \"a long selected text that go\u{2026}\"|Translate selection|-"
+        );
+    }
+}

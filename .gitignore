@@ -1,0 +1,7 @@
+target/
+installer/files/
+Interust-Setup.exe
+update.json
+update.json.sig
+notes.txt
+*secret*key*.txt

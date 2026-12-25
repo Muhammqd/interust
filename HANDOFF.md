@@ -1,0 +1,254 @@
+# Interust - project handoff
+
+(Called "Rust Browser" until Dec 2026.)
+
+A Windows desktop web browser written in Rust. It embeds the Chromium engine through WebView2
+(`wry` 0.47 + `tao` 0.30). Everything is built and tested on Windows with `cargo run --release`.
+(An earlier experiment with the Servo engine was abandoned: heavy build tools, poor site
+compatibility, no video.)
+
+## Build
+- Needs: Rust (stable), Visual Studio Build Tools (C++), WebView2 runtime (already in Windows 10/11).
+- `cargo run --release` from this folder. Close any running copy first, otherwise the build fails with
+  "failed to remove file ... Access is denied".
+- Keep the project path free of spaces if possible.
+- `build.rs` embeds `assets/icon.ico` into the .exe (crate `winres`).
+
+## Files
+- `src/main.rs`  - all Rust logic (struct `Browser`, settings, events, extensions, zoom, shields, memory/CPU control).
+- `src/lists.rs` - built-in ad and tracker domain lists.
+- `src/webstore.rs` - Web Store link parsing, .crx download/verify/unpack (platform independent, unit tested).
+- `src/chrome_ext.rs` - WebView2 extension API wrapper.
+- `assets/ui.html` - the browser interface (tab strip, toolbar, settings/history/bookmarks/downloads/extensions panels). Plain HTML/JS.
+- `assets/start.html` - new-tab page (theme variables are substituted by Rust).
+- `assets/page.js` - script injected into every page and frame before page scripts run: shields (request blocking,
+  fingerprint protection, cookie/script blocking), YouTube ad skipping and quality cap, translation bar,
+  keyboard shortcuts, Ctrl+wheel zoom, SPA URL tracking, fullscreen reporting.
+- `assets/icon.ico`, `assets/icon64.rgba` - app icon (64x64 raw RGBA is used for the window icon).
+
+## Architecture
+- One full-window WebView hosts `ui.html`. Each tab is a separate child WebView placed on top of it
+  (below the 90 px toolbar area). Panels (settings, history, ...) hide the active tab and are drawn by the UI view.
+- The window has NO native title bar (`with_decorations(false)`). The UI draws minimize/maximize/close and the
+  empty tab-strip area drags the window (`drag_window`).
+- UI -> Rust: `window.ipc.postMessage(JSON)`, handled in `Browser::handle_ui` (field `c` is the command).
+- Rust -> UI: `evaluate_script("rb.state(json)")`, `rb.lists(json)`, `rb.mem(mb)`.
+- Pages -> Rust: tiny string messages (`fs:1`, `key:<cmd>`, `url:<href>`), whitelisted in Rust. NOTE: any page can
+  send these (a known limitation).
+- A 5-second tick thread drives memory measurement, cleanup, CPU limiting and saving.
+- Settings are baked into each tab's init script when the tab is created, and refreshed after load (`cfg_ver`).
+  Fingerprint, cookie and script blocking only apply to tabs opened after a change.
+- Chromium flags are built once at startup in `build_args()` (GPU, low memory, JS heap cap, host-resolver rules
+  that block ad/tracker domains). Changing them needs a restart (the UI shows a "Restart now" banner).
+
+## Features
+Tabs, tab groups, incognito, downloads, history, bookmarks, per-site zoom, browser shortcuts (Ctrl+T/W/Shift+T/L/D/H/J/B,
+Ctrl+Tab, Ctrl+1..9, Alt+arrows, F11, F12, Ctrl +/-/0), Brave-style shields with per-site toggle, auto translation
+(Google Translate, see `src/translate.rs`), custom theme colours, performance controls (memory limit slider, CPU core limit,
+JS heap cap, idle-tab sleeping, GPU switch, "Lean/Balanced/Performance" profiles, YouTube quality cap),
+and a simple extension system.
+
+Extensions = folders in `%APPDATA%\Interust\extensions\<id>\` with `manifest.json` (+ .js/.css). They are
+injected as separate init scripts per tab (CSS through adoptedStyleSheets so page CSP cannot block it).
+
+Chrome Web Store extensions are a second, separate system (`src/webstore.rs`, `src/chrome_ext.rs`): an "Add to
+Interust" button on store pages (or paste a link in the Extensions panel) downloads the .crx, checks it matches the ID,
+unpacks it to `%APPDATA%\Interust\chrome-extensions\<id>\` and loads it with WebView2's `AddBrowserExtension`.
+Limits: WebView2 has no toolbar icons/popups (the panel's Open button shows the popup page in a tab, which may not work
+for popups that act on "the current tab"), some chrome.* APIs are unsupported, no themes, no auto-update (install again
+to update). Needs a recent WebView2 runtime.
+
+User data lives in `%APPDATA%\Interust\`: settings.json, history.json, bookmarks.json, zoom.json, extensions\.
+
+## Status
+- Everything up to the memory/CPU sliders, RAM meter fix and top tab strip layout was compiled and run by the owner.
+- The LAST batch (borderless window + custom window controls, F11, zoom, the shortcut set, extensions panel,
+  `rfd` file dialogs) was only syntax-checked, never compiled. Expect small compile fixes.
+- Memory meter uses private working set (`GetProcessMemoryInfo`, same as Task Manager). Trimming uses
+  `SetProcessWorkingSetSizeEx`. API names in the `windows` crate (0.58) differ from the docs in places.
+
+## Open problem: YouTube video stuck on a black player
+Symptom: opening a video from the YouTube home page leaves a black player and a stuck red progress bar; it works
+after a refresh. Tried so far: blocked elements now fire an `error` event, YouTube/Google hosts are exempt from request
+blocking, fingerprint, cookie and script shields (`compat` in page.js), JS heap cap floor of 512 MB, removed
+`--enable-low-end-device-mode`. Result of the last change is unknown. Next diagnostics, in order (1 and 2 are covered by the NO_DNS_BLOCK change above, but still worth testing):
+1. Shield button off for youtube.com, reload.
+2. Settings > Shields: turn off Block ads and Block trackers, restart (this removes the host-resolver DNS blocks).
+3. Remove `--js-flags` / `--renderer-process-limit` in `build_args`.
+4. Disable the YouTube ad skipper and quality cap blocks in page.js.
+
+## Session log (continuation, Dec 2026)
+First pass, before a Windows type-check was set up:
+- Read all of `main.rs` against the wry 0.47 / tao 0.30 / windows 0.58 APIs; found no definite compile errors in the
+  never-compiled batch. `page.js` and the `ui.html` script pass `node --check`; every command `ui.html` sends has a handler.
+- YouTube black player, most likely cause fixed: Google ad/analytics domains (`doubleclick.net`, `googlesyndication.com`,
+  `googleadservices.com`, `2mdn.net`, `google-analytics.com`, `googletagmanager.com`, ...) were blocked at DNS level
+  (`--host-resolver-rules`), which cannot be turned off per site. YouTube's player treats those failed lookups as an ad
+  blocker and stalls. They are now listed in `lists::NO_DNS_BLOCK` and skipped in `push_rules`; the in-page shield still
+  blocks them on other sites. Needs the owner's test (a restart is needed for the flag change).
+- "Restart now" used `.arg()` with embedded quotes, which Rust escapes as `\"` (cmd.exe cannot parse that). Now `raw_arg`.
+- If YouTube is still black after this: do diagnostics 3 and 4 below.
+
+- Added Chrome Web Store extension support (see Features). The whole project passes `cargo check` for
+  x86_64-pc-windows-gnu, including the earlier never-compiled batch; the .crx code has unit tests (`cargo test`).
+  Nothing has been RUN on Windows yet: test store download, install, enable/disable, remove, and restart persistence.
+
+- Owner tested a volume booster extension: it installed but did nothing. Such extensions use `chrome.tabCapture`, which
+  Chrome allows only after a click on a real toolbar icon; WebView2 has none, so they can never work. The install dialog
+  now warns about `tabCapture`, and volume boost is built in: toolbar speaker button (100-600%, per tab), command `vol`,
+  `__rbVol` in page.js (MediaElementSource -> gain -> limiter). Cross-site media without CORS is left alone (routing it
+  would silence it) and the toolbar says so. Tested in Chromium on Linux with test tones, not on Windows or real YouTube.
+
+- Translation, third version. The old Google widget was blocked by CSP; Google's free `translate_a/t` address then refused the
+  owner's connection, so it was removed. Now (`src/translate.rs`): without a key the tab opens Google's public website
+  translator (`translate.google.com/translate?u=` -> `*.translate.goog`); the toolbar button there returns to the original.
+  Selected text opens in Google Translate in a new tab. With a Microsoft Translator key (Settings, official v3 API) text is
+  translated in place (IPC `tr:` -> `__rbTrDone`). Checked on the owner's PC in Claude's built-in browser: one page translated
+  to Arabic, the next showed Google's CAPTCHA (his IP is sometimes flagged). Microsoft path tested with a fake server only.
+- Brave Search: plain Enter added a new line in the search box instead of searching (owner report). Root cause unknown (it
+  works in stock Chromium, so one of our injected scripts or an extension may break Brave's handler). page.js now has a
+  `beforeinput` fallback that searches on Enter and cancels line breaks that were not typed with Shift+Enter.
+
+- Renamed to Interust (crate and exe `interust`). `data_dir()` moves the old `%APPDATA%\rust-browser` folder; the WebView2 profile
+  is now fixed at `%LOCALAPPDATA%\Interust\WebView2` (env var set in `use_fixed_profile`), before it was next to the .exe.
+  Store extensions missing from the profile are loaded again at startup.
+- App-like sites (`APP` in page.js: YouTube, Facebook, ...) stay empty in Google's website translator (owner's screenshot), so
+  they are never sent there. YouTube uses its own `hl=` language; otherwise a bar points to the Microsoft key. Any other
+  translated page still empty 8 s after loading offers "Show original".
+
+- Home page sites are editable (`src/homepage.rs`, `home.json`): add, edit, drag, remove; icon = site logo (fetched by Rust, stored
+  as a data URL), letter/emoji with colour, or own picture. Page -> Rust message `home:<json>`, accepted only from the start page.
+- Bookmarks/history/downloads/extensions/settings are in a three-dots menu: a 46 px row (`#menu` in ui.html, `MENU_H`) under the
+  toolbar; `content_bounds` moves the page down while it is open. A first version used a separate popup webview that closed on
+  blur; the owner reported it never opened (probably closed itself at once), so do not go back to that. Tab webviews cover
+  anything the UI view draws below 90 px, so the tab-group popup (`#gmenu`) is probably cut off too.
+
+- Download folder setting: `dl_dir`, applied in the DownloadStarting handler (falls back to Downloads if the folder is gone).
+- `src/wvext.rs`: WebView2 features wry lacks. (1) Right-click: our items are inserted in WebView2's native menu, so it draws above
+  the page. Page items come from `page_items`; in the toolbar view elements carry a `ctx` function and a right mousedown sends
+  `ctx:<json>`, read when the menu opens. Chosen items run as normal `handle_ui` commands. (2) Downloads: own DownloadStarting
+  handler (wry's is not used), progress/pause/resume/cancel, 60 px bar at the bottom (`#shelf`, `SHELF_H`), closes itself 10 s after
+  everything is done. Checked in Chromium (UI) and by type-check only; the WebView2 calls are UNTESTED on Windows.
+
+## Fast downloads (Mister Download Manager's engine, stage 1, Dec 2026)
+- LICENCE: `vendor/mdm-engine` is GPL-3.0-or-later (github.com/anefzaoui/misterdownloadmanager, commit c5dd9cf), so Interust as
+  a whole is GPL-3.0-or-later. Anyone who gets the program must be able to get its source. The owner agreed to this.
+- `src/dlhelper.rs`: the helper process (`interust.exe --dl-helper`), JSON lines over stdin/stdout. `src/engine.rs`: starts it and
+  talks to it. It runs only while something downloads (closed on the 5 s tick), because the engine does not give memory back.
+- Hand-over: WebView2 starts every download. For files over 5 MB (normal tabs, http/https, known size) `wvext::Offer` goes to
+  the helper with the cookies; WebView2 keeps downloading until the helper says `accept` (same size, ranges work, bytes
+  arrive), then `give_up`. On `reject` WebView2 just goes on.
+- Unfinished files: `name.mdm.part` + `name.mdm.json` beside the target; list in `downloads.json` (no cookies).
+- "Get new link": opens the page; the next download of the same size is checked against the half file (`Mode::Refresh`).
+- Tested: 13 scenarios with the engine repo's `labserver`, on Linux and with the Windows .exe under Wine. NOT tested: the
+  WebView2 side (offer, cookies, give_up) on real Windows.
+- Agreed next stages: 2 = folders by file type, queue/scheduler, many links, statistics; 3 = video (yt-dlp, ffmpeg);
+  4 = torrents (off by default; measure memory first). Low memory matters most to the owner.
+
+## Stage 2 (version 0.8, Dec 2026): sorting, queue, many links, statistics
+- `src/sorting.rs`: file types and folders (`Dirs`). `src/stats.rs`: `stats.json`. `src/system.rs`: clock, keep awake, shutdown.
+- Queue: state `queued`; `pump()` starts waiting downloads up to `dl_max` (helper downloads only). `later` = only in the hours
+  `dl_from`..`dl_to`. Runs on the 5 s tick and whenever a download stops. After a restart, `later` items stay queued, others are paused.
+- "When everything finishes" is never saved; 60 s countdown in the bottom bar with Cancel.
+- Many links: `assets/grab.js` runs in the tab on request and answers `links:<json>` (only the asked tab is heard); list in the UI
+  (`rb.G`); `add_links` makes `fresh` downloads, which the helper starts with `Mode::Direct` (the server names the file).
+- `push_dl` sends at most 3 cards unless the Downloads page is open, to keep long lists light.
+- Tested: helper (7 new scenarios, Linux and the Windows .exe under Wine), UI in Chromium, unit tests. NOT run on real Windows: queue
+  timing, schedule, keep awake, shutdown, folder sorting through WebView2, page grabbing.
+
+## Version 0.10 (Dec 2026): first-start setup; video downloads removed
+- 0.9 had video downloads with yt-dlp and ffmpeg. The user asked to remove them; the sources are in interust-0.9.1.zip.
+  `load_dls` clears what they left: list entries with `video`, their hidden `.interust-video-*` folders, and `<data>/tools`.
+- Setup: panel "setup" (`renderSetup` in ui.html, `body.setup` hides tabs and toolbar), shown while `setup_done` is false, also from
+  Settings. One page: the theme, applied at once; Skip brings the old one back. (A Google sign-in step was removed in 0.10.2 at the
+  user's request.)
+- 0.10.1: `rb.lists` (sent at start by the extension check) redrew the open panel and emptied the setup page. Panels drawn outside
+  `renderList` (settings, setup) must be left out there.
+- A theme change now also reaches open new tab pages (`__rbTheme`).
+
+## Version 0.13: closing without losing tabs
+- `on_close`: 0 quit, 1 quit and reopen the tabs, 2 stay next to the clock (tabs are also written down). `close_window` -> `to_tray` or
+  `quit`; everything that ends the browser by the user's wish goes through `quit`.
+- `session.json`: normal tabs, groups, the one in front; written by the 5 s tick when changed. `open_session` loads only the front tab,
+  `restore_one` adds the others asleep (`discarded`, about:blank), one per event. `once`: for "Restart now", whatever the setting.
+- `src/tray.rs`: icon by Shell_NotifyIcon, clicks through a subclass of the window. `only_one` (mutex): a second start shows the
+  window of the first. A restart passes `--again` and waits for the old process.
+- Tested in Wine: icon, clicks, second start, restart. Not tested: the whole browser going to the tray and back, restoring real tabs.
+- Scroll bars of Interust's own pages are drawn in the theme's colours; websites keep theirs.
+
+## Version 0.12.1: the setup is made on the user's PC
+- The Claude app does not let him download .exe files. `make-setup.bat` builds with crt-static (own folder `target/setup`), collects the
+  files and runs NSIS (official NSIS makes 32-bit setups; that is fine). `installer/THIRD-PARTY.txt` is written beforehand by licenses.py:
+  run it again when dependencies change.
+
+## Version 0.12: setup program
+- `installer/interust.nsi` (NSIS) makes `Interust-Setup.exe`: for one user, no administrator, `%LOCALAPPDATA%\Programs\Interust`; Start menu,
+  desktop (finish page), update over an old version, uninstall (asks before deleting the user's data; default no).
+- It carries the source code and all licences, which GPL-3.0 and the libraries ask for (`installer/licenses.py` writes the list).
+- No WebView2 on the computer: `get_webview2` offers Microsoft's installer at the start.
+- The program in the setup was cross-built on Linux (windows-gnu, std with panic_unwind): needs `WebView2Loader.dll` beside it, but no
+  VCRUNTIME140.dll. A build with the MSVC tools is the other way round.
+- Not signed: SmartScreen warns.
+
+## Version 0.11.2: new tab page
+- Date and time removed. `body::before` draws still colour fades: left edge and top left in `--acc`, bottom right in a hue beside it.
+
+## Version 0.11.1: no console window
+- Release builds use the "windows" subsystem; debug builds keep the console. With no console, a failed start shows a message box and a
+  crash is written to `<data>/crash.txt`. New console programs must be started with `creation_flags(0x0800_0000)`.
+
+## Version 0.11 (Dec 2026): memory
+- The user saw 120 MB idle and thought it had grown. Measured in Chromium (Linux): the UI and new tab page of 0.5, 0.8 and 0.10.2 cost
+  the same (194-196 MB there, noise 2 MB). An extension process is about 9 MB while awake.
+- Spare renderer switched off in `build_args` (about 5 MB there). `--renderer-process-limit=1` was worse (+12 MB). Other switches: noise.
+- `wvext::set_low` (MemoryUsageTargetLevel): tabs that are not in front, and everything while the window is minimized. Not measured.
+- Memory page (click the number): `push_parts` sorts the processes by their command line (`part_of`).
+- `measure` asks Windows only for parents and memory now, not for every detail of every program.
+
+## wry 0.47 notes (API differences that caused compile errors)
+- `with_custom_protocol` handlers take `(webview_id, request)` (two arguments). It is no longer used.
+- `with_new_window_req_handler` returns `bool`.
+- `SetProcessWorkingSetSize` is only available as `SetProcessWorkingSetSizeEx` in `windows` 0.58.
+
+## Ideas not done yet
+Bookmarks bar, tab search, reader mode, sync, password manager, real network-level blocking with
+`WebResourceRequested` (needs the `webview2-com` crate), session restore, find bar UI.
+
+## Version 0.14: popups and redirects to ads
+
+- Before: only a second popup within 1.5 s was stopped, so the ad of every click opened.
+- `src/popups.rs` decides. A window to another website opens only when a real link (or a button that carries
+  the address) to it was just clicked, for the large sign-in/payment sites in `GOOD`, or when the user allows
+  the site (`popup_sites` in settings). Known ad servers never open: `lists.rs` + `assets/popup-domains.txt`.
+- `page.js` ("popup ads") sends `link:[addresses]` for each click, `link:[]` for a click on nothing or on an
+  invisible/empty layer; frames pass it on through the top page. The popup can arrive before this message,
+  so `wait_popup` waits 250 ms. `window.open` gives the page a stand-in window (not on Google/YouTube).
+- Redirects of the tab itself (`with_navigation_handler`): stopped when the address is a known ad server, or
+  when the jump to another site comes within 3 s of the page opening its own next page in a new tab or of a
+  click on nothing. Other redirects (log-in, payment, download servers) are left alone.
+- A new tab that turns into an ad within 8 s is closed and the page it came from is shown again.
+- Notice: `rb.blocked` in ui.html, with Open / Always allow here. Settings > Shields lists the allowed sites.
+- The list is HaGeZi's Pop-Up Ads (GPL-3.0, 24 Dec 2026). To refresh: download
+  `wildcard/popupads-onlydomains.txt` from github.com/hagezi/dns-blocklists, drop the `#` lines, `LC_ALL=C sort -u`.
+  It is searched inside the exe (1.3 MB) and never sent to pages.
+- Tested: rules in Rust, and 26 made-up pages in Chromium with every decision made by the Rust code. Not run on
+  Windows with real sites.
+
+## Version 0.15: updates
+
+- `src/update.rs`: 30 s after the start and then once a day, a short-lived thread reads `update.json` and its Ed25519
+  signature from the newest GitHub release, downloads the setup, checks size and SHA-256 and shows "Interust X is
+  ready". Restart now: `install(r, true)`, tabs come back as with every restart. Later: installed in `quit()`.
+- The setup is started with `/S /UPDATE [/START] /D=folder`. It waits up to a minute for Interust to close.
+- `INTERUST_REPO` and `INTERUST_PUBKEY` are put into the program only when GitHub builds it. A copy built at home, or
+  one without `uninstall.exe` beside it, does not update itself.
+- `.github/workflows/publish.yml` runs on every push to `main`: when the version in Cargo.toml has no release yet, it
+  runs `make-setup.bat ci`, signs with `examples/sign.rs` and makes the release. It stops when the secret key is not
+  the one of the release before. The key (secret `INTERUST_KEY`) is given only to the finished signing tool.
+- `publish.bat` / `publish.ps1`, for the user: installs git and gh, signs in, makes the page and the key
+  (`Documents\Interust secret key.txt`), sends only the files named in the script, waits for the result.
+- For each version: Cargo.toml, Cargo.lock and the top of WHATSNEW.txt (its first line is the version; the lines up to
+  the first empty one are shown to users). Zip the dot files too.
+- Tested: update.rs against a small server (wrong key, changed file, older version, no internet); a whole update from
+  0.15 to 0.16 in Wine with the real setup script and a stand-in for the browser; publish.ps1 against a pretend
+  GitHub. Not run yet: the workflow on GitHub, and an update of the real browser on Windows.
