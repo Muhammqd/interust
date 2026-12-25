@@ -15,10 +15,15 @@ body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;ba
  radial-gradient(ellipse 34vw 95vh at 0 30%,color-mix(in srgb,var(--acc) 34.0%,transparent) 0%,color-mix(in srgb,var(--acc) 32.7%,transparent) 12.5%,color-mix(in srgb,var(--acc) 29.0%,transparent) 25%,color-mix(in srgb,var(--acc) 23.5%,transparent) 37.5%,color-mix(in srgb,var(--acc) 17.0%,transparent) 50%,color-mix(in srgb,var(--acc) 10.5%,transparent) 62.5%,color-mix(in srgb,var(--acc) 5.0%,transparent) 75%,color-mix(in srgb,var(--acc) 1.3%,transparent) 87.5%,color-mix(in srgb,var(--acc) 0.0%,transparent) 100%),
  radial-gradient(ellipse 52vw 34vh at 0 0,color-mix(in srgb,var(--acc) 22.0%,transparent) 0%,color-mix(in srgb,var(--acc) 21.2%,transparent) 12.5%,color-mix(in srgb,var(--acc) 18.8%,transparent) 25%,color-mix(in srgb,var(--acc) 15.2%,transparent) 37.5%,color-mix(in srgb,var(--acc) 11.0%,transparent) 50%,color-mix(in srgb,var(--acc) 6.8%,transparent) 62.5%,color-mix(in srgb,var(--acc) 3.2%,transparent) 75%,color-mix(in srgb,var(--acc) 0.8%,transparent) 87.5%,color-mix(in srgb,var(--acc) 0.0%,transparent) 100%),
  radial-gradient(ellipse 42vw 62vh at 100% 100%,color-mix(in srgb,var(--glow2) 34.0%,transparent) 0%,color-mix(in srgb,var(--glow2) 32.7%,transparent) 12.5%,color-mix(in srgb,var(--glow2) 29.0%,transparent) 25%,color-mix(in srgb,var(--glow2) 23.5%,transparent) 37.5%,color-mix(in srgb,var(--glow2) 17.0%,transparent) 50%,color-mix(in srgb,var(--glow2) 10.5%,transparent) 62.5%,color-mix(in srgb,var(--glow2) 5.0%,transparent) 75%,color-mix(in srgb,var(--glow2) 1.3%,transparent) 87.5%,color-mix(in srgb,var(--glow2) 0.0%,transparent) 100%)}
-/* the user's own picture: it takes the place of the fade, under a layer of the theme's background */
-#wall{position:fixed;inset:0;z-index:-2;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .25s;pointer-events:none}
-#wall.on{opacity:1}
-body.wall::before{background:var(--bg);opacity:var(--dim,.3)}
+/* The user's own picture takes the place of the fade. One layer: the picture with a veil of the theme's
+   background, painted into the page itself. A video takes the place of the picture while it is there. */
+body.wall{--veil:color-mix(in srgb,var(--bg) calc(var(--dim,.3)*100%),transparent);background:linear-gradient(var(--veil),var(--veil)),var(--pic) center/cover no-repeat var(--bg)}
+body.wall::before{display:none}
+body.film{background:none}
+#wallm>*{position:fixed;inset:0;z-index:-2;width:100%;height:100%;object-fit:cover;opacity:calc(1 - var(--dim,.3));pointer-events:none}
+#wallm .off{display:none}
+#wnote{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);padding:6px 14px;border-radius:14px;font-size:12px;color:var(--muted);background:color-mix(in srgb,var(--panel) 85%,transparent);pointer-events:none}
+#wnote:empty{display:none}
 body.wall h1{text-shadow:0 1px 14px color-mix(in srgb,var(--bg) 75%,transparent)}
 body.wall .note,body.wall #tip{color:var(--text);background:color-mix(in srgb,var(--panel) 85%,transparent);padding:6px 14px;border-radius:14px}
 body.wall #tip{margin:-10px 0 0}
@@ -68,7 +73,7 @@ dialog input:focus{border-color:var(--acc)}
 .bt{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}
 .bt button,#file{border:0;border-radius:9px;height:36px;padding:0 16px;background:var(--panel2);color:var(--text);font-size:13px;cursor:pointer}
 #save{background:var(--acc)!important;color:var(--acct)!important;font-weight:600}
-</style></head><body><img id="wall" alt=""><main>
+</style></head><body><div id="wallm"></div><div id="wnote"></div><main>
 <h1>Inte<span>rust</span></h1>
 __NOTE__
 <input id="q" placeholder="Search the web or enter an address" autofocus spellcheck="false">
@@ -163,34 +168,194 @@ $('save').onclick=()=>{
 $('dlg').onkeydown=e=>{if(e.key==='Enter'&&e.target.type==='text'){e.preventDefault();$('save').click()}};
 draw();
 /* ---- wallpaper ---- */
-/* a picture from the computer, made no larger than the screen needs, so that it stays light */
-function wallFile(done,fail){
-  const f=document.createElement('input');f.type='file';f.accept='image/*';
-  f.onchange=()=>{if(!f.files[0])return;const im=new Image(),u=URL.createObjectURL(f.files[0]);
-    im.onerror=()=>{URL.revokeObjectURL(u);fail('That file is not a picture this browser can open.')};
-    im.onload=()=>{
-      const w=im.naturalWidth,h=im.naturalHeight,d=window.devicePixelRatio||1;
-      if(!w||!h)return im.onerror();
+/* a wallpaper from the computer. Pictures are made no larger than the screen needs. Videos and moving
+   pictures stay as they are and go over in pieces, with one still picture of them. */
+function wallFile(done,fail,part,note){
+  const f=document.createElement('input');f.type='file';f.accept='image/*,video/mp4,video/webm';
+  f.onchange=async()=>{const file=f.files[0];if(!file)return;const u=URL.createObjectURL(file);let el;
+    try{
+      const t=new TextDecoder('latin1').decode(await file.slice(0,4096).arrayBuffer());
+      const kind=t.slice(4,8)==='ftyp'&&!/^(avi|hei|hev|mif|msf)/.test(t.slice(8,12))?'video/mp4':t.startsWith('\x1aE\xdf\xa3')?'video/webm'
+        :t.startsWith('GIF8')?'image/gif':t.startsWith('RIFF')&&t.slice(8,12)==='WEBP'&&t.includes('ANIM')?'image/webp':'';
+      const film=kind.startsWith('video'),most=film?40:15;
+      if(kind&&file.size>most*1048576)throw most===40?'That video is too large. Choose one of at most 40 MB; a short loop of 10 to 20 seconds is best.':'That moving picture is too large. Choose one of at most 15 MB, or the same as an MP4 video.';
+      const bad=film||/^video/.test(file.type)?'That video cannot be played here. MP4 (H.264) and WebM work.':'That file is not a picture this browser can open.';
+      el=document.createElement(film?'video':'img');
+      const wait=(e,ms)=>new Promise((ok,no)=>{el.addEventListener(e,ok,{once:true});el.addEventListener('error',()=>no(bad),{once:true});setTimeout(()=>no(bad),ms)});
+      if(film){el.muted=true;el.preload='auto';el.src=u;await wait('loadeddata',15000);
+        if(!el.videoWidth)throw bad;
+        const s=wait('seeked',8000);el.currentTime=Math.min(.5,(el.duration||1)/2);await s}
+      else{el.src=u;await wait('load',30000)}
+      const w=el.videoWidth||el.naturalWidth,h=el.videoHeight||el.naturalHeight,d=window.devicePixelRatio||1;
+      if(!w||!h)throw bad;
+      if(kind&&w*h>2560*1440)throw 'That one is '+w+' x '+h+', which would slow the computer down. Choose one of at most 2560 x 1440.';
       const z=Math.min(1,Math.max(screen.width*d/w,screen.height*d/h),Math.sqrt(2560*1600/(w*h)));
       const c=document.createElement('canvas');c.width=Math.max(1,Math.round(w*z));c.height=Math.max(1,Math.round(h*z));
-      const x=c.getContext('2d');x.imageSmoothingQuality='high';x.drawImage(im,0,0,c.width,c.height);
+      const x=c.getContext('2d');x.imageSmoothingQuality='high';
+      /* (a bitmap can be thrown away at once; a drawn <img> stays unpacked in memory for a while) */
+      let bm=null;if(!film)try{bm=await createImageBitmap(file,{resizeWidth:c.width,resizeHeight:c.height,resizeQuality:'high'})}catch(e){}
+      x.drawImage(bm||el,0,0,c.width,c.height);if(bm)bm.close();
       let q=.85,o;do{o=c.toDataURL('image/webp',q);q-=.15}while(o.length>2800000&&q>.2);
-      c.width=c.height=0;im.onerror=null;im.src='';URL.revokeObjectURL(u);
-      o.length>3000000?fail('That picture is too large.'):done(o)};
-    im.src=u};
+      c.width=c.height=0;
+      if(o.length>3000000)throw 'That picture is too large.';
+      if(kind)await cut(file,part,p=>note('Saving\u2026 '+p+'%'));
+      note('');done(o,kind,file.size)
+    }catch(e){fail(typeof e==='string'?e:'That file could not be used.')}
+    if(el)el.removeAttribute('src');URL.revokeObjectURL(u)};
   f.click()}
-let wurl='';
-/* data: the picture, '' for none, null for no change; dim: how much of the theme's colour lies over it, in % */
-window.__rbWall=async(data,dim)=>{
-  document.body.style.setProperty('--dim',dim/100);
-  if(data===null)return;
-  const w=$('wall');let u='';
-  if(data)try{u=URL.createObjectURL(await(await fetch(data)).blob());const t=new Image();t.src=u;await t.decode()}catch(e){u=''}
-  if(wurl)URL.revokeObjectURL(wurl);wurl=u;
-  if(u)w.src=u;else w.removeAttribute('src');
-  w.classList.toggle('on',!!u);document.body.classList.toggle('wall',!!u);$('wdel').hidden=!u;$('wset').textContent=u?'Change wallpaper':'Choose wallpaper'};
+async function cut(file,part,tell){for(let n=0,at=0;at<file.size;n++,at+=393216){tell(Math.round(100*at/file.size));
+  part(n,await new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.slice(r.result.indexOf(',')+1));r.onerror=()=>no('The file could not be read.');r.readAsDataURL(file.slice(at,at+393216))}))}}
+let mk=null,mv=null,mel=null,pieces=[],old=false,busy=false,focus=true,bye=0,soon=0,murl='',turn=0;
+/* still: where the picture is, '' for none (left out: no change); dim: how much of the theme's colour
+   lies over it, in %; move: where the video is */
+window.__rbWall=async o=>{
+  document.body.style.setProperty('--dim',o.dim/100);
+  if(o.still===undefined)return;
+  stopMove();mv=o.move||null;const n=++turn,B=document.body;
+  if(o.still)try{const t=new Image();t.src=o.still;await t.decode()}catch(e){
+    /* the short way to the file is closed: have it sent */
+    if(n===turn&&!o.still.startsWith('data:'))say('wall!');return}
+  if(n!==turn)return;
+  B.style.setProperty('--pic',o.still?'url("'+o.still+'")':'none');B.classList.toggle('wall',!!o.still);
+  $('wdel').hidden=!o.still;$('wset').textContent=o.still?'Change wallpaper':'Choose wallpaper';if(!o.still)mv=null;play()};
+window.__rbEdit=()=>{edit=true;draw()};
 $('wdel').hidden=true;
-$('wset').onclick=()=>wallFile(d=>{$('werr').textContent='';say('wall='+d)},m=>{$('werr').textContent=m});
+$('wset').onclick=()=>wallFile((d,kind,size)=>{$('werr').textContent='';say(kind?'wallm='+kind+'|'+size+'|'+d:'wall='+d)},m=>{$('werr').textContent=m},(n,b)=>say('wallp'+n+':'+b),m=>{$('wset').textContent=m||'Change wallpaper'});
 $('wdel').onclick=()=>say('wall=');
+/* A moving wallpaper. The player reads it from the disk in small parts, so the file is never in memory as
+   a whole. It plays only while this page is on the screen and Interust is the program in front, and it
+   is let go soon after the page is hidden. */
+function stopMove(){endMake();clearTimeout(soon);clearTimeout(bye);busy=false;pieces=[];document.body.classList.remove('film');
+  if(mel){const m=mel;mel=null;m.removeAttribute('src');if(m.load)m.load();m.remove()}if(murl){URL.revokeObjectURL(murl);murl=''}}
+function play(){
+  const go=mv&&focus&&!document.hidden;
+  if(!mel){if(go&&!busy){busy=true;soon=setTimeout(()=>{old?(pieces=[],say('wallv?'+mv.id+':0')):mv.make?make(mv.make):film(mv.src)},400)}return}
+  if(mk)mk.go(!!go);
+  if(mel.play)go?mel.play().catch(()=>{}):mel.pause();
+  else{mel.classList.toggle('off',!go);document.body.classList.toggle('film',!!go&&mel.complete!==false)}}
+function film(src,o){
+  busy=false;const v=!!o||mv.k.startsWith('video'),m=mel=document.createElement(v?'video':'img');
+  if(v){m.muted=true;m.loop=true;m.playsInline=true;m.disablePictureInPicture=true;m.disableRemotePlayback=true;m.preload='metadata'}
+  if(o&&o.key){m.crossOrigin='anonymous';m.loop=false}
+  m.style.visibility='hidden';
+  m.addEventListener(v?'playing':'load',()=>{m.style.visibility='';document.body.classList.add('film')},{once:true});
+  m.addEventListener('error',()=>{if(m!==mel)return;const k=mv;if(k.make){giveUp();stopMove();mv=k;return play()}stopMove();if(old)mv=null;else{old=true;mv=k;play()}});
+  m.src=src;$('wallm').append(m);play()}
+/* The user wants it smaller or with fewer pictures a second (Settings), or it is a GIF, which costs far more
+   memory than a video. It is filmed once while it plays here, and from then on that film is the wallpaper. */
+function endMake(){const m=mk;mk=null;$('wnote').textContent='';if(m&&m.rec&&m.rec.state!=='inactive')m.rec.stop();if(mel&&mel.play)mel.loop=true}
+/* no need for it, or not possible: the original stays */
+function giveUp(){const m=mv.make;if(!m)return;delete mv.make;endMake();say('walls='+mv.id+'|'+m.key+'|0|0')}
+/* Gives the function that puts a picture on the canvas, made smaller. A picture of a video goes by way of plain
+   pixels: drawImage keeps its own copy of every one for a while, hundreds of MB. */
+function lens(c){
+  const x=c.getContext('2d',{alpha:false,willReadFrequently:true});x.imageSmoothingQuality='medium';let img=null,mid,y,plain=typeof VideoFrame==='undefined';
+  const draw=s=>x.drawImage(s,0,0,c.width,c.height);
+  return async s=>{
+    if(plain||!s.videoWidth)return draw(s);
+    const f=new VideoFrame(s);try{
+      const w=f.visibleRect.width,h=f.visibleRect.height;
+      if(w!==s.videoWidth||h!==s.videoHeight){plain=true;return draw(s)} /* turned, as from a phone */
+      if(!img){mid=document.createElement('canvas');mid.width=w;mid.height=h;y=mid.getContext('2d',{alpha:false,willReadFrequently:true});img=new ImageData(w,h)}
+      await f.copyTo(img.data,{format:'RGBA'});y.putImageData(img,0,0);draw(mid)}
+    catch(e){plain=true;draw(s)}finally{f.close()}}}
+/* `rate`: a computer that is too slow to film at full speed gets it played slower, and the film's clock is set right after */
+function make(o,rate=1){
+  const me=mk={o,go(){},want:0};
+  const camera=(w,h,secs)=>{
+    const z=o.q?Math.min(1,o.q/Math.min(w,h)):1,c=document.createElement('canvas'),even=n=>Math.max(2,2*Math.round(n*z/2));c.width=even(w);c.height=even(h);
+    const x=lens(c),s=c.captureStream(0),t=s.getVideoTracks()[0],out=[];
+    const type=['video/webm;codecs=vp9','video/webm;codecs=vp8'].find(k=>MediaRecorder.isTypeSupported(k));
+    const rec=me.rec=new MediaRecorder(s,{mimeType:type,videoBitsPerSecond:Math.round(Math.min(c.width*c.height*Math.min(o.fps||30,30)*.15,2.4e8/secs)*rate)});
+    rec.ondataavailable=e=>out.push(e.data);let next=0;me.z=z;
+    let wait=false;me.shot=async(src,at)=>{$('wnote').textContent='Making the wallpaper lighter: '+Math.min(99,Math.round(100*at/secs))+'%';
+      if(at<next-.008)return;me.want++;next=o.fps?Math.max(next+1/o.fps,at):0;if(wait)return;wait=true;try{await x(src)}finally{wait=false}t.requestFrame()};
+    me.end=()=>new Promise(ok=>{rec.onstop=()=>ok(new Blob(out,{type:'video/webm'}));rec.stop()});return c};
+  const done=async()=>{
+    const raw=new Uint8Array(await(await me.end()).arrayBuffer());if(mk!==me)return;
+    const n=clock(raw,rate);
+    if(n<me.want*.85&&rate>.2){const k=mv;stopMove();mv=k;busy=true;return make(o,rate/2)}
+    const b=new Blob([raw],{type:'video/webm'});
+    if(n<Math.max(2,me.want*.6)||b.size>40*1048576)throw 0;
+    if(me.show)me.show(b);
+    $('wnote').textContent='';
+    /* this page is replaced then, so not in the middle of something */
+    while($('q').value||edit||$('dlg').open||document.hidden){await new Promise(k=>setTimeout(k,700));if(mk!==me)return}
+    await cut(b,(n,p)=>say('wallp'+n+':'+p),()=>{});if(mk===me)say('walls='+mv.id+'|'+o.key+'|'+b.size+'|'+(document.hasFocus()?1:0))};
+  const no=()=>{if(mk!==me)return;giveUp();if(!mel||!mel.play){stopFilm();film(mv.src)}};
+  if(mv.k==='image/gif')return gifFilm(me,camera,done,no,rate).catch(no);
+  film(mv.src,o);const m=mel;m.defaultPlaybackRate=m.playbackRate=rate;
+  m.addEventListener('loadedmetadata',()=>{if(mk!==me)return;try{
+    if(!(m.duration>0&&m.duration<=600)||!o.fps&&o.q>=Math.min(m.videoWidth,m.videoHeight))return giveUp();
+    camera(m.videoWidth,m.videoHeight,m.duration);me.rec.start(1000);me.go=on=>{const r=me.rec;if(r.state==='recording'&&!on)r.pause();else if(r.state==='paused'&&on)r.resume()};
+    const f=(_,i)=>{if(mk!==me||me.rec.state==='inactive')return;me.shot(m,i.mediaTime).catch(no);m.requestVideoFrameCallback(f)};m.requestVideoFrameCallback(f)}catch(e){giveUp()}});
+  m.addEventListener('ended',()=>{if(mk!==me||!me.rec)return;m.loop=true;m.playbackRate=1;const fps=m.getVideoPlaybackQuality().totalVideoFrames/m.duration;m.play().catch(()=>{});
+    /* it had no more pictures a second than that anyway */
+    if(me.z===1&&fps<=o.fps*1.1)return giveUp();me.want=Math.min(fps,o.fps||fps)*m.duration;done().catch(no)})}
+/* counts the pictures in a film (WebM) and sets the length of its unit of time */
+function clock(b,rate){
+  let n=0,p=0;const num=keep=>{let l=1,m=128;while(l<8&&!(b[p]&m)){l++;m>>=1}let v=keep?b[p]:b[p]&m-1,all=v===m-1;for(let i=1;i<l;i++){v=v*256+b[p+i];all=all&&b[p+i]===255}p+=l;return all&&!keep?-1:v};
+  while(p<b.length){const id=num(true),z=num(false);
+    if(id===0x18538067||id===0x1f43b675||id===0x1549a966)continue;
+    if(id===0xa3||id===0xa0)n++;
+    if(id===0x2ad7b1){let v=0;for(let i=0;i<z;i++)v=v*256+b[p+i];v=Math.round(v*rate);for(let i=z-1;i>=0;i--){b[p+i]=v&255;v=v>>>8}}
+    if(z<0)break;p+=z}
+  return n}
+function stopFilm(){const m=mel;mel=null;if(m)m.remove();document.body.classList.remove('film')}
+async function gifFilm(me,camera,done,no,rate){
+  const G=gif(new Uint8Array(await(await fetch(mv.src)).arrayBuffer()));if(mk!==me)return;busy=false;
+  const n=G.f.length;if(n<2||me.o.key==='0-0'&&G.w*G.h*4*n<3e7)throw 0;
+  const secs=G.f.reduce((a,f)=>a+f.d,0);if(secs>600)throw 0;
+  const s=document.createElement('canvas');s.width=G.w;s.height=G.h;const x=s.getContext('2d'),out=document.createElement('canvas'),y=out.getContext('2d',{alpha:false}),bg=getComputedStyle(document.body).getPropertyValue('--bg');out.width=G.w;out.height=G.h;
+  mel=camera(G.w,G.h,secs);$('wallm').append(mel);document.body.classList.add('film');me.rec.start(1000);
+  let i=0,t=0,from=performance.now(),on=true,timer=0;
+  const step=()=>{if(mk!==me||!on)return;try{
+    if(i===n)return over();
+    G.next(i,x);y.fillStyle=bg;y.fillRect(0,0,G.w,G.h);y.drawImage(s,0,0);me.shot(out,t).catch(no);t+=G.f[i++].d;timer=setTimeout(step,Math.max(0,from+t*1000/rate-performance.now()))}catch(e){no()}};
+  const over=()=>{me.go=()=>{};me.show=b=>{stopFilm();murl=URL.createObjectURL(b);film(murl,{})};done().catch(no)};
+  me.go=v=>{if(v===on)return;on=v;clearTimeout(timer);if(v){me.rec.resume();from=performance.now()-t*1000/rate;step()}else me.rec.pause()};
+  step();play()}
+/* reads a GIF: w, h, its pictures f (d: seconds), and next(i, context) paints picture i over the one before */
+function gif(b){
+  const u=p=>b[p]|b[p+1]<<8,w=u(6),h=u(8),f=[];if(b[0]!==71||!w||!h||w*h>4e6)throw 0;
+  const table=(p,k)=>{const n=2<<(k&7),a=new Uint32Array(256);for(let i=0;i<n;i++,p+=3)a[i]=(255<<24|b[p+2]<<16|b[p+1]<<8|b[p])>>>0;return [a,p]};
+  let p=13,all=null,d=0,clear=-1,after=0;if(b[10]&128)[all,p]=table(p,b[10]);
+  const skip=()=>{while(b[p])p+=b[p]+1;p++};
+  while(p<b.length){const c=b[p++];
+    if(c===0x21){if(b[p++]===0xf9){after=b[p+1]>>2&7;clear=b[p+1]&1?b[p+4]:-1;d=u(p+2)}skip()}
+    else if(c===0x2c){const o={x:u(p),y:u(p+2),w:u(p+4),h:u(p+6),clear,after,d:d<2?.1:d/100},k=b[p+8];p+=9;o.t=all;if(k&128)[o.t,p]=table(p,k);o.lace=k&64;o.at=p++;skip();if(o.t&&o.w&&o.h&&o.w*o.h<=4e6)f.push(o);d=after=0;clear=-1}
+    else break}
+  const img=new ImageData(w,h),px=new Uint32Array(img.data.buffer),pre=new Uint16Array(4096),suf=new Uint8Array(4096),st=new Uint8Array(4097);let kept=null;
+  const unpack=o=>{ /* LZW */
+    let q=o.at,m=b[q++];const n=o.w*o.h,out=new Uint8Array(n).fill(o.clear<0?0:o.clear),cl=1<<m;if(m<1||m>11)return out;
+    for(let i=0;i<cl;i++)suf[i]=i;
+    let size=m+1,nx=cl+2,last=-1,first=0,bits=0,buf=0,left=0,i=0;
+    while(i<n){
+      while(bits<size){if(!left){left=b[q++];if(!left)return out}buf|=b[q++]<<bits;bits+=8;left--}
+      let c=buf&(1<<size)-1;buf>>>=size;bits-=size;
+      if(c===cl){size=m+1;nx=cl+2;last=-1;continue}if(c===cl+1)break;
+      if(last<0){if(c>=cl)break;out[i++]=first=c;last=c;continue}
+      const got=c;let s=0;if(c>nx)break;if(c===nx){st[s++]=first;c=last}
+      while(c>=cl){st[s++]=suf[c];c=pre[c]}st[s++]=first=c;
+      if(nx<4096){pre[nx]=last;suf[nx]=first;nx++;if(nx===1<<size&&size<12)size++}
+      last=got;while(s&&i<n)out[i++]=st[--s]}
+    return out};
+  const area=(o,g)=>{for(let y=o.y;y<Math.min(h,o.y+o.h);y++)for(let x=o.x;x<Math.min(w,o.x+o.w);x++)g(y*w+x,(y-o.y)*o.w+x-o.x)};
+  return {w,h,f,next(i,ctx){
+    const o=f[i],e=f[i-1];if(e&&e.after===2)area(e,a=>{px[a]=0});else if(e&&e.after===3&&kept)px.set(kept);
+    if(o.after===3)kept=px.slice();
+    let v=unpack(o);if(o.lace){const l=new Uint8Array(v.length);let r=0;for(const [a,s] of [[0,8],[4,8],[2,4],[1,2]])for(let y=a;y<o.h;y+=s)l.set(v.subarray(r*o.w,++r*o.w),y*o.w);v=l}
+    area(o,(a,k)=>{if(v[k]!==o.clear)px[a]=o.t[v[k]]});ctx.putImageData(img,0,0)}}}
+/* the long way, only if the short one is closed: the file is sent in pieces */
+window.__rbWallPart=async(id,n,b)=>{
+  if(!mv||id!==mv.id||n!==pieces.length||!busy)return;
+  if(document.hidden||!b){busy=false;pieces=[];return}
+  pieces.push(await(await fetch('data:application/octet-stream;base64,'+b)).blob());
+  if(!mv||id!==mv.id||!busy)return;
+  if(n+1<mv.n)return say('wallv?'+id+':'+(n+1));
+  murl=URL.createObjectURL(new Blob(pieces,{type:mv.k}));pieces=[];film(murl)};
+window.__rbWallPlay=on=>{focus=on;play()};
+document.addEventListener('visibilitychange',()=>{clearTimeout(bye);if(document.hidden)bye=setTimeout(()=>{stopMove()},20000);play()});
+addEventListener('pagehide',stopMove);addEventListener('pageshow',e=>{if(e.persisted)play()});
 say('wall?');
 </script></body></html>

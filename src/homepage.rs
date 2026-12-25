@@ -1,6 +1,6 @@
 //! Sites pinned to the home page (new tab), and fetching their logos.
 
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,81 @@ fn clean(mut s: Site) -> Option<Site> {
 pub fn is_wallpaper(s: &str) -> bool {
     let body = ["webp", "jpeg", "png"].iter().find_map(|k| s.strip_prefix(&format!("data:image/{k};base64,")));
     s.len() <= 3_000_000 && body.is_some_and(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c)))
+}
+
+/// A moving wallpaper is kept in one file and goes to the page in pieces of this size.
+pub const PIECE: u64 = 3_000_000;
+pub const MOVE_MAX: u64 = 40 << 20;
+
+/// The size of the pieces in which a chosen file comes in.
+pub const PIECE_IN: u64 = 393_216;
+/// The player asks for the video in parts; it gets at most this much at once.
+const PART: u64 = 1 << 20;
+/// Home pages read the wallpaper at http://interust-wall.localhost/<secret>/still and /move.
+pub const WALL: &str = "interust-wall";
+
+type Answer = wry::http::Response<std::borrow::Cow<'static, [u8]>>;
+
+/// Answers such a request, from the files in `dir`. Every website could ask too, so without the secret
+/// there is nothing here.
+pub fn wall_file(dir: &std::path::Path, secret: &str, path: &str, range: Option<&str>) -> Answer {
+    let none = |code: u16| wry::http::Response::builder().status(code).body(Vec::new().into()).unwrap_or_default();
+    let what = path.strip_prefix('/').and_then(|p| p.strip_prefix(secret)).and_then(|p| p.strip_prefix('/')).filter(|_| !secret.is_empty());
+    let ok = |code: u16, kind: &str, b: Vec<u8>| {
+        wry::http::Response::builder().status(code).header("Content-Type", kind).header("Cache-Control", if kind.starts_with("video") { "no-store" } else { "private, max-age=3600" }).header("X-Content-Type-Options", "nosniff").header("Content-Length", b.len()).body(b)
+    };
+    match what {
+        Some("still") => {
+            let Some(s) = std::fs::read_to_string(dir.join("wallpaper.txt")).ok().filter(|s| is_wallpaper(s)) else { return none(404) };
+            let (head, b) = s.split_once(";base64,").unwrap_or_default();
+            let b = crate::webstore::unbase64(b).unwrap_or_default();
+            ok(200, head.trim_start_matches("data:"), b).map(|r| r.map(Into::into)).unwrap_or_else(|_| none(500))
+        }
+        Some(w @ ("move" | "small")) => {
+            let mut head = [0u8; 16];
+            let file = std::fs::File::open(dir.join(if w == "small" { "wallpaper.small" } else { "wallpaper.bin" })).and_then(|mut f| f.read_exact(&mut head).map(|_| f));
+            let (Ok(mut f), Some(kind)) = (file, ["video/mp4", "video/webm", "image/gif", "image/webp"].iter().find(|k| is_moving(k, &head))) else { return none(404) };
+            let len = f.metadata().map_or(0, |m| m.len());
+            // "bytes=a-b" or "bytes=a-"; anything else gets the whole file
+            let want = range.and_then(|r| r.trim().strip_prefix("bytes=")).and_then(|r| r.split_once('-')).and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().unwrap_or(u64::MAX))));
+            let (from, to) = match want {
+                Some((a, b)) if a < len && b >= a => (a, b.min(len - 1).min(a + PART - 1)),
+                Some(_) => return none(416),
+                None if len <= MOVE_MAX => (0, len.saturating_sub(1)),
+                None => return none(404),
+            };
+            let mut b = Vec::with_capacity((to - from + 1) as usize);
+            if f.seek(std::io::SeekFrom::Start(from)).and_then(|_| f.take(to - from + 1).read_to_end(&mut b)).is_err() {
+                return none(500);
+            }
+            let mut r = match ok(if want.is_some() { 206 } else { 200 }, kind, b) {
+                Ok(r) => r.map(std::borrow::Cow::from),
+                Err(_) => return none(500),
+            };
+            let h = r.headers_mut();
+            h.insert("Accept-Ranges", wry::http::HeaderValue::from_static("bytes"));
+            // the home page has no address of its own, and has to read the pictures to make them smaller
+            h.insert("Access-Control-Allow-Origin", wry::http::HeaderValue::from_static("*"));
+            if want.is_some() {
+                if let Ok(v) = format!("bytes {from}-{to}/{len}").parse() {
+                    h.insert("Content-Range", v);
+                }
+            }
+            r
+        }
+        _ => none(404),
+    }
+}
+
+/// Is the file what the page says it is?
+pub fn is_moving(kind: &str, head: &[u8]) -> bool {
+    match kind {
+        "video/mp4" => head.get(4..8) == Some(b"ftyp".as_slice()),
+        "video/webm" => head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+        "image/gif" => head.starts_with(b"GIF8"),
+        "image/webp" => head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP".as_slice()),
+        _ => false,
+    }
 }
 
 fn get(url: &str, max: u64) -> Option<(String, Vec<u8>)> {
@@ -175,6 +250,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hands_out_the_wallpaper() {
+        let dir = std::env::temp_dir().join(format!("interust-wall-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ask = |p: &str, r: Option<&str>| {
+            let a = wall_file(&dir, "s3cret", p, r);
+            let h = |k: &str| a.headers().get(k).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+            (a.status().as_u16(), h("content-range"), h("content-type"), a.body().to_vec())
+        };
+        assert_eq!(ask("/s3cret/still", None).0, 404);
+        assert_eq!(ask("/s3cret/move", None).0, 404);
+        std::fs::write(dir.join("wallpaper.txt"), "data:image/webp;base64,UklGRg==").unwrap();
+        let mut film = vec![0x1a, 0x45, 0xdf, 0xa3];
+        film.extend((0..2_500_000u32).map(|i| (i % 251) as u8));
+        std::fs::write(dir.join("wallpaper.bin"), &film).unwrap();
+        // without the secret there is nothing
+        for p in ["/still", "/move", "/", "", "//move", "/s3cre/move", "/s3cret", "/s3cret/", "/s3cretmove", "/s3cret/../move", "/s3cret/wallpaper.bin", "/s3cret/move/", "/S3CRET/move"] {
+            assert_eq!(ask(p, None).0, 404, "{p}");
+        }
+        assert_eq!(wall_file(&dir, "", "//move", None).status(), 404);
+        assert_eq!(ask("/s3cret/still", None), (200, String::new(), "image/webp".into(), b"RIFF".to_vec()));
+        // the way a player asks: from here to the end, again and again
+        let (mut got, mut n) = (Vec::new(), 0);
+        while got.len() < film.len() {
+            let from = got.len();
+            let (code, range, kind, b) = ask("/s3cret/move", Some(&format!("bytes={from}-")));
+            assert_eq!((code, kind.as_str()), (206, "video/webm"));
+            assert_eq!(range, format!("bytes {from}-{}/{}", from + b.len() - 1, film.len()));
+            assert!(b.len() as u64 <= PART);
+            got.extend(b);
+            n += 1;
+        }
+        assert!(got == film && n == 3);
+        assert_eq!(ask("/s3cret/move", Some("bytes=1-3")).3, [0x45, 0xdf, 0xa3]);
+        let last = film.len() - 1;
+        assert_eq!(ask("/s3cret/move", Some(&format!("bytes={last}-99999999999"))).3.len(), 1);
+        for r in [format!("bytes={}-", film.len()), "bytes=9-3".into(), "bytes=18446744073709551615-".into()] {
+            assert_eq!(ask("/s3cret/move", Some(&r)).0, 416, "{r}");
+        }
+        for r in ["bytes=-5", "bytes=a-b", "x", "", "bytes=-", "bytes=0-1,5-6é"] {
+            assert!([200, 206].contains(&ask("/s3cret/move", Some(r)).0), "{r}");
+        }
+        assert_eq!(ask("/s3cret/small", None).0, 404);
+        std::fs::write(dir.join("wallpaper.small"), &film[..50]).unwrap();
+        assert_eq!(ask("/s3cret/small", None).3, film[..50]);
+        std::fs::write(dir.join("wallpaper.bin"), "<html>").unwrap();
+        assert_eq!(ask("/s3cret/move", None).0, 404);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn finds_logos() {
         let html = r#"<head><LINK rel="shortcut icon" href='/a.ico?x=1&amp;y=2'><link href=img/t.png rel=apple-touch-icon>
             <link rel="stylesheet" href="x.css"><link rel="icon" data-href="no" href="//cdn.x.com/i.svg"></head>"#;
@@ -212,5 +337,15 @@ mod tests {
             }
         });
         assert_eq!(fetch_logo(&url).unwrap(), "data:image/png;base64,iVBOR2FiYw==");
+    }
+
+    #[test]
+    fn moving_wallpapers() {
+        assert!(is_moving("video/mp4", b"\0\0\0\x20ftypisom....") && is_moving("video/webm", b"\x1a\x45\xdf\xa3x") && is_moving("image/gif", b"GIF89a") && is_moving("image/webp", b"RIFF....WEBPVP8X"));
+        let bad: [(&str, &[u8]); 4] = [("video/mp4", b"MZ\x90\0\0\0\0\0\0"), ("image/gif", b"<html><script>"), ("text/html", b"GIF89a...."), ("", b"GIF89a....")];
+        for (k, h) in bad {
+            assert!(!is_moving(k, h), "{k}");
+        }
+        assert!(!is_moving("video/mp4", b""));
     }
 }

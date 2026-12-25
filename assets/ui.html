@@ -873,23 +873,6 @@ function dirButtons(kind){
 }
 function dirText(){return rb.st.settings.dl_dir||'your Downloads folder'}
 
-/* a picture from the computer, made no larger than the screen needs, so that it stays light */
-function wallFile(done,fail){
-  const f=document.createElement('input');f.type='file';f.accept='image/*';
-  f.onchange=()=>{if(!f.files[0])return;const im=new Image(),u=URL.createObjectURL(f.files[0]);
-    im.onerror=()=>{URL.revokeObjectURL(u);fail('That file is not a picture this browser can open.')};
-    im.onload=()=>{
-      const w=im.naturalWidth,h=im.naturalHeight,d=window.devicePixelRatio||1;
-      if(!w||!h)return im.onerror();
-      const z=Math.min(1,Math.max(screen.width*d/w,screen.height*d/h),Math.sqrt(2560*1600/(w*h)));
-      const c=document.createElement('canvas');c.width=Math.max(1,Math.round(w*z));c.height=Math.max(1,Math.round(h*z));
-      const x=c.getContext('2d');x.imageSmoothingQuality='high';x.drawImage(im,0,0,c.width,c.height);
-      let q=.85,o;do{o=c.toDataURL('image/webp',q);q-=.15}while(o.length>2800000&&q>.2);
-      c.width=c.height=0;im.onerror=null;im.src='';URL.revokeObjectURL(u);
-      o.length>3000000?fail('That picture is too large.'):done(o)};
-    im.src=u};
-  f.click()}
-
 function renderSettings(){
   var sc=$('panel').scrollTop;
   var p=$('p_settings');p.innerHTML='';var s=rb.st,S=s.settings;
@@ -924,11 +907,19 @@ function renderSettings(){
   pk.append(picker('Background','bg'),picker('Text','text'),picker('Accent','accent'));
   p.appendChild(row('Custom colours','Everything else is derived from these three',pk));
 
-  var wd='Your own picture behind the home page. It is made smaller to fit your screen, so it stays light',ww=el('div','chips');
-  var wc=el('button','btn',S.wallpaper?'Change\u2026':'Choose picture\u2026');
-  if(S.wallpaper){var wx=el('button','btn','Remove');wx.onclick=function(){post({c:'wallpaper',img:''})};ww.append(wx)}
-  ww.append(wc);var wr=row('Wallpaper',wd,ww);p.appendChild(wr);
-  wc.onclick=function(){wallFile(function(d){post({c:'wallpaper',img:d})},function(m){wr.querySelector('small').textContent=m})};
+  var wd='Your own picture, or a moving one (MP4, WebM or GIF), behind the home page. Pictures are made smaller to fit your screen',ww=el('div','chips');
+  var wc=el('button','btn',S.wallpaper?'Change\u2026':'Choose\u2026');wc.title='Opens the home page, where you choose it';
+  if(S.wallpaper){var wx=el('button','btn','Remove');wx.onclick=function(){post({c:'wallpaper'})};ww.append(wx)}
+  ww.append(wc);p.appendChild(row('Wallpaper',wd,ww));wc.onclick=function(){post({c:'wall_choose'})};
+  if(S.wallpaper&&S.wall_move)p.appendChild(row('Play the moving wallpaper','It stops when Interust is minimized or another program is in front. Off: a still picture, and no extra memory',mkToggle('wall_play')));
+  if(S.wallpaper){
+    var wk=S.wall_q+'-'+S.wall_fps,wm=S.wall_move,wh=!wm?'Only for moving wallpapers. Yours is a still picture, which needs very little memory':wm==='image/webp'?'Not for a moving WebP. The same as an MP4, WebM or GIF works':S.wall_made==='!'+wk?'Yours plays as it is: it is no larger than this, or it could not be made lighter':'';
+    var ws=wh||(wk==='0-0'?'':S.wall_made===wk?'In use now':'Open the home page and let the wallpaper play through once. It is made ready meanwhile');
+    var wq=mkSelect('wall_q',[['0','Original'],['1080','1080p'],['720','720p'],['480','480p']],true),wf=mkSelect('wall_fps',[['0','Original'],['60','60 fps'],['30','30 fps'],['24','24 fps'],['15','15 fps']],true);
+    wq.disabled=wf.disabled=!wm||wm==='image/webp';
+    p.appendChild(row('Wallpaper quality',wh||'Lower needs less memory. 720p is a good choice'+(ws?'. '+ws:''),wq));
+    p.appendChild(row('Wallpaper frames per second','Fewer is easier on the graphics card and the battery, more is smoother',wf));
+  }
   if(S.wallpaper)p.appendChild(row('Soften the wallpaper','Lays the background colour of the theme over it, so that the text is easier to read',mkSlider('wall_dim',0,90,5,function(v){return v+'%'})));
 
   sec(p,'Performance');

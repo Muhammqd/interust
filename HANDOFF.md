@@ -297,3 +297,43 @@ What was found, and the fix. Keep these rules when changing the code.
   a download ran); `calm_gpu` (default on) turns the engine's video overlays off.
 - `engine-log.txt` in the data folder: every time a process of the web engine ends by itself.
 - `check-graphics.bat` (+ .ps1) only reads: graphics chips, drivers, overlay settings and errors of the last 7 days.
+
+## Version 0.18.1: moving wallpapers
+
+- `wallFile` (the same in start.html and ui.html) recognises MP4, WebM, GIF and animated WebP by their first bytes, takes a
+  still picture of them and sends the file in pieces of 3 MB (`home:wallp<n>:` / `wallpart`), then `home:wallm=kind|size|still`.
+  At most 40 MB (video) or 15 MB (GIF), at most 2560x1440. Rust checks order, size and first bytes, keeps `wallpaper.bin`.
+- The home page shows the still picture first, asks for the pieces with `wallv?id:n` 0.4 s later and makes a blob of them.
+  Not SetVirtualHostNameToFolderMapping: Microsoft says media are very slow to load that way.
+- It plays only while the page is visible, Interust is the program in front (`front.rs`; not tao's `Focused(false)`,
+  which also comes when a click moves the keyboard into the page); not at all with Windows' battery saver. 20 s after the page is hidden everything is let go.
+- (An earlier note here said about 95 MB more while playing. That was measured with a far too simple clip and was wrong; see 0.18.2.)
+
+## Version 0.18.2: the memory of the wallpaper
+
+He showed 560 MB with a wallpaper and 229 MB without.
+- Home pages now read the wallpaper from the disk themselves: `http://interust-wall.localhost/<word>/still` and `/move`, answered by `homepage::wall_file` through wry's custom protocol. `<word>` is new at every start (`wall_word`); without it the answer is 404, so a website learns nothing. A video is handed out in parts of at most 1 MB (`PART`, 206 answers), so it is never in memory as a whole.
+- If the page cannot reach that address it says `wall!`, and the picture is sent as before (`wall_sent`); a video that fails falls back to `wallv?` pieces.
+- The still picture is the background of `body`, with the veil painted into it: one layer. While a video plays, `body.film` takes that background away (it must be `none`: a colour on `body` would cover the video, which lies at z-index -2).
+- After choosing or removing, every open home page is replaced by a new one (`renew_home`): the old one is closed FIRST (`wvext::close`), or the engine may put the new page into the same process. Only the end of the process gives back what unpacking took.
+- Choosing happens only on the home page. Settings opens it (`wall_choose`): the toolbar's page lives as long as Interust and would keep that memory.
+- Measured in Linux Chromium, whole browser, above a home page without wallpaper (old -> new): picture +38 -> +9 MB; 1080p30 WebM +320 -> +102; 720p30 WebM -> +46; 1080p60 MP4 of 26 MB +340 -> +151; 1440p60 MP4 +416 -> +200; GIF 720p of 12 MB +309 -> +167; removed +265 -> +3. Not measured on Windows.
+- The pages themselves did not grow since 0.16 (home page 243-249 MB, toolbar 234-235 MB in the same measure).
+
+## Version 0.18.3: quality and frames per second of a moving wallpaper
+
+- Settings `wall_q` (0, 1080, 720, 480: the shorter side) and `wall_fps` (0, 60, 30, 24, 15). The chosen file stays as it is in `wallpaper.bin`; the lighter one is `wallpaper.small`, and `wall_made` says for which "q-fps" it was made ("!q-fps": not needed, or not possible). `wall_film()` in main.rs decides which plays.
+- The home page makes it (`make` in start.html): it films the wallpaper once while it plays (canvas, MediaRecorder, VP9), sends the pieces as `wallp<n>:` and then `walls=id|key|size|focus`; `small_wallpaper` checks it and puts a fresh page in place. Not while something is typed or edited there. It pauses with the wallpaper.
+- `clock()` counts the pictures in the film. Under 85% of what it should have, it is filmed again at half the speed (down to a quarter or less), and TimecodeScale in the file is set to match, so slow computers get a smooth film too.
+- Pictures of a video go by `VideoFrame.copyTo` and putImageData: drawImage kept copies of them (peak 1100 MB, now 684 MB with a 1440p60 original).
+- A large GIF becomes a video in any case (`gif()` reads it; compared with PIL: the same pixels). A moving WebP cannot be read that way and stays as it is.
+- Measured in Linux Chromium, above a home page without wallpaper, 1440p60 MP4: original +200, 1080p 30 fps +78, 720p 30 fps +44, 480p 24 fps +23 MB. GIF 720p of 12 MB: +167 -> +38 MB. Frames per second change little in memory (720p 30 -> 15: 6 MB), but less is decoded and drawn.
+- Not tested on Windows: MediaRecorder and VideoFrame in WebView2.
+
+## Version 0.18.4: full screen from a maximized window
+
+His picture: a full screen video that ended 48 pixels above the edge of the screen, with an old window frame in the strip.
+Windows still calls the window maximized in full screen, and tao 0.30 then keeps the inside clear of the taskbar
+(WM_NCCALCSIZE, rcWork). `frame.rs` answers that message first while full screen is on (`frame::full`, told before
+`set_fullscreen`). Seen and checked with the real tao in Wine with a 48 pixel "taskbar": inside 1920x1032 before,
+1920x1080 now; also for F11, after minimizing, and back to maximized and normal.

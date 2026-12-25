@@ -30,3 +30,15 @@ pub fn shut_down() {
         let _ = std::process::Command::new("shutdown").args(["/s", "/t", "10"]).creation_flags(0x0800_0000).spawn();
     }
 }
+
+/// Windows' battery saver is on.
+#[cfg(windows)]
+pub fn battery_saver() -> bool {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.SystemStatusFlag == 1
+}
+#[cfg(not(windows))]
+pub fn battery_saver() -> bool {
+    false
+}

@@ -1,3 +1,9 @@
+0.18.4
+- Moving wallpapers: choose an MP4, WebM or GIF for the home page, with Customize or in Settings under Appearance. They stop while Interust is minimized or another program is in front.
+- Wallpapers need much less memory, and give it back when you remove them.
+- New in Settings under Appearance: the quality and the frames per second of a moving wallpaper.
+- Full screen videos fill the whole screen again, also when Interust was maximized before.
+
 0.17.1
 - Gentler on the graphics card, against a black screen while downloading or watching videos: Safer graphics in Settings, under Performance.
 - Security update. Websites can no longer crash Interust, press its shortcuts, or show another site's address.

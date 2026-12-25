@@ -349,6 +349,11 @@ mod imp {
         let _ = unsafe { wv.controller().CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_19>()).and_then(|c| c.SetMemoryUsageTargetLevel(level)) };
     }
 
+    /// Ends the page now; the view itself is dropped soon after.
+    pub fn close(wv: &WebView) {
+        let _ = unsafe { wv.controller().Close() };
+    }
+
     // ---- downloads
 
     struct Op {
@@ -608,6 +613,7 @@ mod imp {
     pub fn ui_menu(_: &WebView, _: Arc<Mutex<Vec<Value>>>, _: impl Fn(String) + 'static) {}
     pub fn set_muted(_: &WebView, _: bool) {}
     pub fn set_low(_: &WebView, _: bool) {}
+    pub fn close(_: &WebView) {}
     pub fn watch_downloads(_: &WebView, _: bool, _: impl Fn(DlInfo) + 'static, _: impl Fn(Offer) + 'static) {}
     pub fn set_fast_min(_: i64) {}
     pub fn first_id(_: u64) {}

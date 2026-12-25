@@ -1933,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "interust"
-version = "0.17.1"
+version = "0.18.4"
 dependencies = [
  "aws-lc-rs",
  "http",

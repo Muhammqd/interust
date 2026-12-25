@@ -161,6 +161,32 @@ fn split_crx<'a>(crx: &'a [u8], id: &str) -> Result<(&'a [u8], &'a [u8]), String
     Err(if found { "The package was changed after its developer signed it, so it was not installed.".into() } else { wrong() })
 }
 
+pub fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    let body = b.strip_suffix(b"==").or(b.strip_suffix(b"=")).unwrap_or(b);
+    if b.len() % 4 != 0 || body.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(b.len() / 4 * 3);
+    for c in body.chunks(4) {
+        let mut n = 0u32;
+        for i in 0..4 {
+            let v = match c.get(i) {
+                Some(c @ b'A'..=b'Z') => c - b'A',
+                Some(c @ b'a'..=b'z') => c - b'a' + 26,
+                Some(c @ b'0'..=b'9') => c - b'0' + 52,
+                Some(b'+') => 62,
+                Some(b'/') => 63,
+                Some(_) => return None,
+                None => 0,
+            };
+            n = n << 6 | v as u32;
+        }
+        out.extend_from_slice(&n.to_be_bytes()[1..c.len()]);
+    }
+    Some(out)
+}
+
 pub fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -439,6 +465,17 @@ mod tests {
         assert_eq!(read_json(&p.staged.join("manifest.json")).unwrap()["key"], base64(key));
         assert_eq!(page_url(&id, &p.staged).unwrap(), format!("chrome-extension://{id}/popup.html"));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn base64_there_and_back() {
+        for n in 0..200usize {
+            let b: Vec<u8> = (0..n).map(|i| (i * 37 + n) as u8).collect();
+            assert_eq!(unbase64(&base64(&b)), Some(b));
+        }
+        for bad in ["A", "AAAAA", "AA=A", "AB CD", "A===", "é123", "====", "AAAA===="] {
+            assert_eq!(unbase64(bad), None, "{bad}");
+        }
     }
 
     #[test]

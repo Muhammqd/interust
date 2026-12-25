@@ -5,6 +5,8 @@ mod bridge;
 mod chrome_ext;
 mod dlhelper;
 mod engine;
+mod frame;
+mod front;
 mod homepage;
 mod lists;
 mod popups;
@@ -19,7 +21,8 @@ mod wvext;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -112,6 +115,14 @@ struct Settings {
     /// the picture itself is in wallpaper.txt
     wallpaper: bool,
     wall_dim: u8,
+    /// what is in wallpaper.bin (video/mp4, ...); empty: the wallpaper does not move
+    wall_move: String,
+    wall_play: bool,
+    /// at most so many lines, and pictures a second; 0: as it is
+    wall_q: u16,
+    wall_fps: u8,
+    /// for which "q-fps" wallpaper.small was made; with "!" in front: that one is not needed
+    wall_made: String,
     /// sites that may open popups
     popup_sites: Vec<String>,
     shield_off_hosts: Vec<String>,
@@ -176,6 +187,11 @@ impl Default for Settings {
             safe_sites: true,
             wallpaper: false,
             wall_dim: 30,
+            wall_move: String::new(),
+            wall_play: true,
+            wall_q: 0,
+            wall_fps: 0,
+            wall_made: String::new(),
             popup_sites: Vec::new(),
             shield_off_hosts: Vec::new(),
             translate: 1,
@@ -248,6 +264,18 @@ struct Download {
     secs: f64,
     #[serde(skip)]
     sample: (Instant, i64),
+}
+
+/// Moves a film whose pieces have all come in to its place, if it is what the page says it is.
+fn take_film(part: &Path, to: &Path, kind: &str, size: u64) -> bool {
+    let mut head = [0u8; 16];
+    let whole = size > 0 && size <= homepage::MOVE_MAX && fs::metadata(part).is_ok_and(|m| m.len() == size);
+    let right = whole && fs::File::open(part).and_then(|mut f| f.read_exact(&mut head)).is_ok() && homepage::is_moving(kind, &head);
+    let ok = right && fs::rename(part, to).is_ok();
+    if !ok {
+        let _ = fs::remove_file(part);
+    }
+    ok
 }
 
 fn data_dir() -> PathBuf {
@@ -882,6 +910,8 @@ enum UserEvent {
     Update(update::State),
     /// the note about a full screen page has been there long enough
     FsNoteOver,
+    /// another window came to the front, maybe ours
+    Front,
     /// look again at what `waiting` holds
     PopupCheck,
     Dl(wvext::DlInfo),
@@ -1012,6 +1042,16 @@ struct Browser {
     /// sites that were full screen since the start, and whether the note about it is up
     fs_seen: HashSet<String>,
     fs_note: bool,
+    focused: bool,
+    wall_id: u64,
+    /// part of the wallpaper's address, so that no website can ask for it
+    wall_word: String,
+    /// the wallpaper has to be sent to the page, it cannot fetch it
+    wall_sent: bool,
+    /// open the next home page ready for choosing
+    wall_edit: bool,
+    /// the piece of a new wallpaper that comes next
+    wall_next: u64,
     update: Option<update::State>,
     update_busy: bool,
     /// when to look for a new version next
@@ -1106,6 +1146,12 @@ impl Browser {
             home_word: bridge::secret(),
             fs_seen: HashSet::new(),
             fs_note: false,
+            focused: true,
+            wall_id: 1,
+            wall_word: bridge::secret(),
+            wall_sent: false,
+            wall_edit: false,
+            wall_next: u64::MAX,
             last_popup: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
@@ -1474,7 +1520,13 @@ impl Browser {
         }
         let b = match url {
             Some(u) => b.with_url(u),
-            None => b.with_html(self.start_page(incognito)),
+            None => {
+                let (dir, word) = (data_dir(), self.wall_word.clone());
+                b.with_custom_protocol(homepage::WALL.into(), move |_, q| {
+                    homepage::wall_file(&dir, &word, q.uri().path(), q.headers().get("range").and_then(|v| v.to_str().ok()))
+                })
+                .with_html(self.start_page(incognito))
+            }
         };
         let wv = b.build_as_child(&self.window)?;
         let home = self.home_word.clone();
@@ -2137,7 +2189,23 @@ impl Browser {
             }
             "restart" => self.restart(),
             "update_check" => self.check_update(),
-            "wallpaper" => self.set_wallpaper(v["img"].as_str().unwrap_or("")),
+            "wallpaper" => self.set_wallpaper(None, "", "", 0),
+            // on the home page and not here: what it takes to unpack a picture goes with that page, while
+            // the toolbar's page stays as long as Interust runs
+            "wall_choose" => {
+                self.close_panel();
+                match self.tabs.iter().position(|t| t.url.is_empty() && !t.incognito) {
+                    Some(i) => {
+                        self.activate(i);
+                        let _ = self.tabs[i].webview.evaluate_script("window.__rbEdit&&window.__rbEdit()");
+                    }
+                    None => {
+                        self.wall_edit = true; // as soon as the page is there
+                        self.new_tab(None, false, None);
+                    }
+                }
+                self.push_state();
+            }
             "hide" => {
                 self.ui_hidden = !self.ui_hidden;
                 self.panel = None;
@@ -2328,12 +2396,36 @@ impl Browser {
         if !self.tabs.iter().any(|t| t.id == id && t.url.is_empty()) {
             return;
         }
+        if raw == "wall!" {
+            self.wall_sent = true; // the short way does not work on this computer
+            return self.show_wallpaper(Some(id), false);
+        }
         if raw == "wall?" {
             // read from the disk each time, so that the picture takes no memory in between
             return self.show_wallpaper(Some(id), false);
         }
         if let Some(img) = raw.strip_prefix("wall=") {
-            return self.set_wallpaper(img);
+            return self.set_wallpaper(Some(id), img, "", 0);
+        }
+        if let Some((kind, (size, img))) = raw.strip_prefix("wallm=").and_then(|x| x.split_once('|')).and_then(|(k, x)| Some((k, x.split_once('|')?))) {
+            return self.set_wallpaper(Some(id), img, kind, size.parse().unwrap_or(0));
+        }
+        if let Some(x) = raw.strip_prefix("walls=") {
+            if let [wall, key, size, focus] = x.split('|').collect::<Vec<_>>()[..] {
+                if wall == self.wall_id.to_string() && key == self.wall_key() {
+                    self.small_wallpaper(id, key, size.parse().unwrap_or(0), focus == "1");
+                }
+            }
+            return;
+        }
+        if let Some((n, b)) = raw.strip_prefix("wallp").and_then(|x| x.split_once(':')) {
+            return self.wall_piece(n.parse().unwrap_or(u64::MAX), b);
+        }
+        if let Some((wall, n)) = raw.strip_prefix("wallv?").and_then(|x| x.split_once(':')) {
+            if wall == self.wall_id.to_string() {
+                self.send_piece(id, n.parse().unwrap_or(u64::MAX));
+            }
+            return;
         }
         if let Some(l) = homepage::parse(raw) {
             self.home = l;
@@ -2341,32 +2433,161 @@ impl Browser {
         }
     }
 
-    fn set_wallpaper(&mut self, img: &str) {
-        let file = data_dir().join("wallpaper.txt");
-        if img.is_empty() {
-            let _ = fs::remove_file(file);
-        } else if !homepage::is_wallpaper(img) || fs::write(file, img).is_err() {
+    /// The next piece of a moving wallpaper that the user has chosen.
+    fn wall_piece(&mut self, n: u64, b64: &str) {
+        let part = data_dir().join("wallpaper.part");
+        if n == 0 {
+            let _ = fs::remove_file(&part);
+            self.wall_next = 0;
+        }
+        let b = webstore::unbase64(b64).filter(|b| n == self.wall_next && n <= homepage::MOVE_MAX / homepage::PIECE_IN && !b.is_empty());
+        let ok = b.is_some_and(|b| fs::OpenOptions::new().create(true).append(true).open(&part).and_then(|mut f| f.write_all(&b)).is_ok());
+        self.wall_next = if ok { n + 1 } else { u64::MAX }; // one lost piece, and the rest is of no use
+    }
+
+    /// `img`: the picture, or the still picture of a moving one that has just come in pieces.
+    /// `from`: the home page on which it was chosen.
+    fn set_wallpaper(&mut self, from: Option<u64>, img: &str, kind: &str, size: u64) {
+        let (file, part, film) = (data_dir().join("wallpaper.txt"), data_dir().join("wallpaper.part"), data_dir().join("wallpaper.bin"));
+        if !img.is_empty() && !homepage::is_wallpaper(img) {
             return;
         }
+        if !kind.is_empty() {
+            if !take_film(&part, &film, kind, size) {
+                return;
+            }
+        } else {
+            let _ = fs::remove_file(&film);
+        }
+        if img.is_empty() {
+            let _ = fs::remove_file(file);
+        } else if fs::write(file, img).is_err() {
+            return;
+        }
+        self.wall_next = u64::MAX;
+        self.wall_id += 1;
         self.settings.wallpaper = !img.is_empty();
+        self.settings.wall_move = kind.into();
+        self.settings.wall_made.clear();
+        let _ = fs::remove_file(data_dir().join("wallpaper.small"));
         save_json("settings.json", &self.settings);
-        self.show_wallpaper(None, false);
+        // The engine keeps much of what a page once needed for unpacking pictures and videos. So every
+        // home page that is open starts anew, in a process of its own, and the old ones end.
+        let ids: Vec<u64> = self.tabs.iter().filter(|t| t.url.is_empty() && !t.discarded).map(|t| t.id).collect();
+        for id in ids {
+            self.renew_home(id, from.is_some());
+        }
         self.push_state();
     }
 
-    /// For one home page, or for all that are open.
-    fn show_wallpaper(&self, tab: Option<u64>, only_dim: bool) {
-        let img = if only_dim {
-            Value::Null
-        } else if self.settings.wallpaper {
-            json!(fs::read_to_string(data_dir().join("wallpaper.txt")).ok().filter(|s| homepage::is_wallpaper(s)).unwrap_or_default())
-        } else {
-            if tab.is_some() {
-                return; // it has none to begin with
+    /// The quality that the user wants the moving wallpaper to have.
+    fn wall_key(&self) -> String {
+        format!("{}-{}", self.settings.wall_q, self.settings.wall_fps)
+    }
+
+    /// The home page has made the lighter film (its pieces have come in), or says that there is no need (size 0).
+    fn small_wallpaper(&mut self, tab: u64, key: &str, size: u64, focus: bool) {
+        self.wall_next = u64::MAX;
+        let made = size > 0 && take_film(&data_dir().join("wallpaper.part"), &data_dir().join("wallpaper.small"), "video/webm", size);
+        self.settings.wall_made = if made { key.into() } else { format!("!{key}") };
+        save_json("settings.json", &self.settings);
+        if made {
+            self.wall_id += 1;
+            // the page that did the work goes, and its memory with it
+            self.renew_home(tab, focus);
+            for id in self.tabs.iter().filter(|t| t.url.is_empty() && !t.discarded).map(|t| t.id).collect::<Vec<_>>() {
+                self.show_wallpaper(Some(id), false);
             }
-            json!("")
-        };
-        let js = format!("window.__rbWall&&window.__rbWall({img},{})", self.settings.wall_dim);
+        }
+        self.push_state();
+    }
+
+    /// Which film plays: its file, its name for the home page, its kind; and whether a lighter one is to be made.
+    fn wall_film(&self) -> (PathBuf, &'static str, String, bool) {
+        let (s, key) = (&self.settings, self.wall_key());
+        let small = data_dir().join("wallpaper.small");
+        // a GIF needs so much memory that it becomes a video in any case
+        let plain = s.wall_move == "image/webp" || (key == "0-0" && s.wall_move != "image/gif");
+        if !plain && s.wall_made == key && small.exists() {
+            return (small, "small", "video/webm".into(), false);
+        }
+        (data_dir().join("wallpaper.bin"), "move", s.wall_move.clone(), !plain && s.wall_made != format!("!{key}"))
+    }
+
+    /// Puts a new page in the place of an open home page.
+    fn renew_home(&mut self, id: u64, focus: bool) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        self.next_id += 1;
+        let new = self.next_id;
+        wvext::close(&self.tabs[i].webview); // first, or the new page could be put into the same process
+        if let Ok(wv) = self.make_webview(new, None, self.tabs[i].incognito, true) {
+            self.tabs[i].id = new;
+            self.tabs[i].webview = wv;
+            self.show_active();
+            if focus && i == self.active && self.panel.is_none() {
+                let _ = self.tabs[i].webview.focus();
+            }
+            popups::closed(id);
+        }
+    }
+
+    /// Only one piece is in memory at a time, and only when a home page asks for it.
+    fn send_piece(&self, tab: u64, n: u64) {
+        use std::io::Seek;
+        let mut b = Vec::new();
+        if let Some(at) = n.checked_mul(homepage::PIECE).filter(|at| *at < homepage::MOVE_MAX) {
+            let _ = fs::File::open(self.wall_film().0).and_then(|mut f| {
+                f.seek(std::io::SeekFrom::Start(at))?;
+                f.take(homepage::PIECE).read_to_end(&mut b)
+            });
+        }
+        if let Some(t) = self.tabs.iter().find(|t| t.id == tab) {
+            let _ = t.webview.evaluate_script(&format!("window.__rbWallPart&&window.__rbWallPart({},{n},\"{}\")", self.wall_id, webstore::base64(&b)));
+        }
+    }
+
+    /// The moving wallpaper stops while another program is in front or Interust is minimized.
+    fn check_front(&mut self) {
+        let on = front::is_front(self.hwnd());
+        if on == self.focused {
+            return;
+        }
+        self.focused = on;
+        if self.settings.wall_move.is_empty() {
+            return;
+        }
+        if let Some(t) = self.tabs.get(self.active).filter(|t| t.url.is_empty() && !t.discarded) {
+            let _ = t.webview.evaluate_script(&format!("window.__rbWallPlay&&window.__rbWallPlay({on})"));
+        }
+    }
+
+    /// For one home page, or for all that are open.
+    fn show_wallpaper(&mut self, tab: Option<u64>, only_dim: bool) {
+        let s = &self.settings;
+        let mut o = json!({"dim": s.wall_dim});
+        if !only_dim {
+            let at = format!("http://{}.localhost/{}", homepage::WALL, self.wall_word);
+            let n = self.wall_id;
+            o["still"] = if !s.wallpaper {
+                json!("")
+            } else if self.wall_sent {
+                json!(fs::read_to_string(data_dir().join("wallpaper.txt")).ok().filter(|s| homepage::is_wallpaper(s)).unwrap_or_default())
+            } else {
+                json!(format!("{at}/still?{n}"))
+            };
+            if s.wallpaper && s.wall_play && !s.wall_move.is_empty() && !system::battery_saver() {
+                let (file, name, kind, make) = self.wall_film();
+                let len = fs::metadata(file).map_or(0, |m| m.len());
+                if len > 0 {
+                    o["move"] = json!({"id": n, "k": kind, "n": len.div_ceil(homepage::PIECE), "src": format!("{at}/{name}?{n}")});
+                    if make {
+                        o["move"]["make"] = json!({"key": self.wall_key(), "q": s.wall_q, "fps": s.wall_fps});
+                    }
+                }
+            }
+        }
+        let edit = if std::mem::take(&mut self.wall_edit) { "window.__rbEdit&&window.__rbEdit();" } else { "" };
+        let js = format!("window.__rbWall&&(window.__rbWall({o}),window.__rbWallPlay({}));{edit}", self.focused);
         for t in self.tabs.iter().filter(|t| t.url.is_empty() && !t.discarded && tab.map_or(true, |id| id == t.id)) {
             let _ = t.webview.evaluate_script(&js);
         }
@@ -2682,6 +2903,9 @@ impl Browser {
                 "block_trackers" => s.block_trackers = b.unwrap_or(s.block_trackers),
                 "block_fingerprint" => s.block_fingerprint = b.unwrap_or(s.block_fingerprint),
                 "clear_cookies_on_exit" => s.clear_cookies_on_exit = b.unwrap_or(s.clear_cookies_on_exit),
+                "wall_play" => s.wall_play = b.unwrap_or(s.wall_play),
+                "wall_q" => s.wall_q = n.filter(|n| [0, 1080, 720, 480].contains(n)).unwrap_or(0) as u16,
+                "wall_fps" => s.wall_fps = n.filter(|n| [0, 60, 30, 24, 15].contains(n)).unwrap_or(0) as u8,
                 "wall_dim" => s.wall_dim = n.unwrap_or(30).min(90) as u8,
                 "safe_sites" => s.safe_sites = b.unwrap_or(s.safe_sites),
                 "auto_update" => s.auto_update = b.unwrap_or(s.auto_update),
@@ -2749,6 +2973,9 @@ impl Browser {
         }
         if k == "wall_dim" {
             self.show_wallpaper(None, true);
+        }
+        if ["wall_play", "wall_q", "wall_fps"].contains(&k) {
+            self.show_wallpaper(None, false);
         }
         if k == "theme" {
             // new tab pages that are already open
@@ -2951,7 +3178,9 @@ impl Browser {
     }
 
     fn sync_window_fs(&self) {
-        self.window.set_fullscreen(if self.fullscreen || self.kiosk {
+        let on = self.fullscreen || self.kiosk;
+        frame::full(on);
+        self.window.set_fullscreen(if on {
             Some(Fullscreen::Borderless(None))
         } else {
             None
@@ -3776,6 +4005,7 @@ impl Browser {
     fn tick(&mut self) {
         self.measure();
         self.check_minimized();
+        self.check_front();
         if self.panel.as_deref() == Some("memory") {
             self.push_parts();
         }
@@ -4024,6 +4254,7 @@ impl Browser {
             UserEvent::NewTabFrom(id, u) => self.on_popup(id, u),
             UserEvent::NavStopped(id, u) => self.on_nav_stopped(id, u),
             UserEvent::PopupCheck => self.check_popups(),
+            UserEvent::Front => self.check_front(),
             UserEvent::FsNoteOver => {
                 self.fs_note = false;
                 let _ = self.ui.evaluate_script("rb.fs(null)");
@@ -4189,6 +4420,10 @@ fn start() -> wry::Result<()> {
         .with_navigation_handler(|u| !UI_THERE.load(Ordering::Relaxed) && bridge::is_own(&u))
         .with_new_window_req_handler(|_| false)
         .build_as_child(&window)?;
+    let p_front = proxy.clone();
+    front::watch(move || {
+        let _ = p_front.send_event(UserEvent::Front);
+    });
     wvext::no_drop(&ui);
     wvext::on_failed(&ui, |what| {
         let file = data_dir().join("engine-log.txt");
@@ -4219,6 +4454,7 @@ fn start() -> wry::Result<()> {
 
     let mut browser = Browser::new(window, ui, proxy.clone(), settings, args, cfg, seed);
     let tray_proxy = proxy.clone();
+    frame::listen(browser.hwnd());
     tray::listen(browser.hwnd(), move |a| {
         let _ = tray_proxy.send_event(UserEvent::Tray(a));
     });
@@ -4244,7 +4480,12 @@ fn start() -> wry::Result<()> {
                 browser.apply_layout();
                 browser.check_minimized();
             }
-            Event::WindowEvent { event: WindowEvent::Focused(true), .. } => browser.check_minimized(),
+            Event::WindowEvent { event: WindowEvent::Focused(on), .. } => {
+                if on {
+                    browser.check_minimized();
+                }
+                browser.check_front(); // asks Windows; `on` alone would be wrong (see front.rs)
+            }
             Event::UserEvent(ev) => {
                 browser.on_event(ev);
                 if browser.exit {
