@@ -62,11 +62,6 @@ fn is_store(source: &str) -> bool {
     url::Url::parse(source).is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some("chromewebstore.google.com") && u.port().is_none())
 }
 
-/// The toolbar and panels are one page of our own, without an address. Nothing else may steer it.
-pub fn is_own(source: &str) -> bool {
-    source.is_empty() || source.starts_with("about:") || source.starts_with("data:")
-}
-
 /// An address as it is shown: without a name in front, which can look like another website
 /// (`https://www.paypal.com@evil.example/`).
 pub fn shown(u: &str) -> String {
@@ -164,7 +159,6 @@ mod tests {
         assert_eq!(shown("https://u:p@a.b?x"), "https://a.b?x");
         assert_eq!((shown("about:blank"), shown("data:text/html,x"), shown("blob:https://a.b/1")), (String::new(), String::new(), "blob:https://a.b/1".into()));
         assert!(may_open("https://a.b") && may_open("FILE:///C:/a.pdf") && !may_open("javascript://%0aalert(1)") && !may_open("data://x") && !may_open("a.b"));
-        assert!(is_own("about:blank") && !is_own("https://evil.example/") && !is_own("file:///C:/x.html"));
     }
 
     pub const FITS: &[(&str, &str, bool)] = &[

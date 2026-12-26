@@ -94,9 +94,9 @@ pub fn wall_file(dir: &std::path::Path, secret: &str, path: &str, range: Option<
             let b = crate::webstore::unbase64(b).unwrap_or_default();
             ok(200, head.trim_start_matches("data:"), b).map(|r| r.map(Into::into)).unwrap_or_else(|_| none(500))
         }
-        Some(w @ ("move" | "small")) => {
+        Some("move") => {
             let mut head = [0u8; 16];
-            let file = std::fs::File::open(dir.join(if w == "small" { "wallpaper.small" } else { "wallpaper.bin" })).and_then(|mut f| f.read_exact(&mut head).map(|_| f));
+            let file = std::fs::File::open(dir.join("wallpaper.bin")).and_then(|mut f| f.read_exact(&mut head).map(|_| f));
             let (Ok(mut f), Some(kind)) = (file, ["video/mp4", "video/webm", "image/gif", "image/webp"].iter().find(|k| is_moving(k, &head))) else { return none(404) };
             let len = f.metadata().map_or(0, |m| m.len());
             // "bytes=a-b" or "bytes=a-"; anything else gets the whole file
@@ -128,6 +128,27 @@ pub fn wall_file(dir: &std::path::Path, secret: &str, path: &str, range: Option<
         }
         _ => none(404),
     }
+}
+
+/// The address as typed, in full; None: not one of a website.
+pub fn address(s: &str) -> Option<String> {
+    let s = s.trim();
+    let named = s.split_once("://").is_some_and(|(a, _)| a.starts_with(|c: char| c.is_ascii_alphabetic()) && a.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)));
+    let u = url::Url::parse(&if named { s.to_string() } else { format!("https://{s}") }).ok()?;
+    let h = u.host_str()?;
+    (matches!(u.scheme(), "http" | "https") && !s.contains(char::is_whitespace) && (h.contains(['.', ':']) || h == "localhost")).then(|| u.to_string())
+}
+
+/// What a chosen file is, if it moves; `head`: its first few KB.
+pub fn moving_kind(head: &[u8]) -> Option<&'static str> {
+    let has = |b: &[u8]| head.windows(b.len()).any(|w| w == b);
+    // pictures from phones (HEIC, AVIF) begin like an MP4
+    let photo = head.get(8..12).is_some_and(|b| [b"avi", b"hei", b"hev", b"mif", b"msf"].iter().any(|k| b.starts_with(*k)));
+    ["video/mp4", "video/webm", "image/gif", "image/webp"].into_iter().find(|k| is_moving(k, head) && match *k {
+        "video/mp4" => !photo,
+        "image/webp" => has(b"ANIM"),
+        _ => true,
+    })
 }
 
 /// Is the file what the page says it is?
@@ -291,9 +312,6 @@ mod tests {
         for r in ["bytes=-5", "bytes=a-b", "x", "", "bytes=-", "bytes=0-1,5-6é"] {
             assert!([200, 206].contains(&ask("/s3cret/move", Some(r)).0), "{r}");
         }
-        assert_eq!(ask("/s3cret/small", None).0, 404);
-        std::fs::write(dir.join("wallpaper.small"), &film[..50]).unwrap();
-        assert_eq!(ask("/s3cret/small", None).3, film[..50]);
         std::fs::write(dir.join("wallpaper.bin"), "<html>").unwrap();
         assert_eq!(ask("/s3cret/move", None).0, 404);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -337,6 +355,29 @@ mod tests {
             }
         });
         assert_eq!(fetch_logo(&url).unwrap(), "data:image/png;base64,iVBOR2FiYw==");
+    }
+
+    #[test]
+    fn addresses_as_typed() {
+        for (a, b) in [("example.com", "https://example.com/"), (" http://a.b/c?d=e#f ", "http://a.b/c?d=e#f"), ("localhost:3000", "https://localhost:3000/"), ("[::1]", "https://[::1]/"), ("Exämple.com", "https://xn--exmple-cua.com/")] {
+            assert_eq!(address(a).as_deref(), Some(b), "{a}");
+        }
+        for a in ["", "nonsense", "javascript:alert(1)", "file:///c:/x", "a b.com", "https://", "data:text/html,x", "edge://settings", "ftp://a.b/"] {
+            assert_eq!(address(a), None, "{a}");
+        }
+    }
+
+    #[test]
+    fn what_a_file_is() {
+        let f = |b: &[u8]| moving_kind(b);
+        assert_eq!(f(b"\0\0\0\x20ftypisom...."), Some("video/mp4"));
+        assert_eq!(f(b"\0\0\0\x20ftypheic...."), None);
+        assert_eq!(f(b"\0\0\0\x20ftypavif...."), None);
+        assert_eq!(f(b"RIFF....WEBPVP8X....ANIM"), Some("image/webp"));
+        assert_eq!(f(b"RIFF....WEBPVP8 ........"), None);
+        assert_eq!(f(b"GIF89a"), Some("image/gif"));
+        assert_eq!(f(b""), None);
+        assert_eq!(f(b"\xFF\xD8\xFF\xE0"), None);
     }
 
     #[test]

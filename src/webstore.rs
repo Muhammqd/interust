@@ -50,7 +50,10 @@ pub fn download(id: &str, chromium_version: &str) -> Result<Vec<u8>, String> {
         .build()
         .get(&url)
         .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
+        .map_err(|e| match e {
+            ureq::Error::Status(c, _) => format!("The Chrome Web Store did not give this extension (error {c}). It may have been taken down."),
+            _ => "The Chrome Web Store could not be reached. Check the internet connection and try again.".to_string(),
+        })?;
     let mut buf = Vec::new();
     res.into_reader()
         .take(MAX_CRX + 1)

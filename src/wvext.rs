@@ -114,13 +114,24 @@ pub fn page_items(t: &Target, incognito: bool) -> Vec<Value> {
     v
 }
 
+/// A cookie that lives only as long as the engine, kept in memory while the engine rests.
+#[derive(Clone)]
+pub struct Kept {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    pub site: i32,
+}
+
 #[cfg(windows)]
 mod imp {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use serde_json::Value;
@@ -136,7 +147,7 @@ mod imp {
     use windows::Win32::System::WinRT::EventRegistrationToken;
     use wry::{WebView, WebViewExtWindows};
 
-    use super::{page_items, target_path, DlInfo, Offer, Target};
+    use super::{page_items, target_path, DlInfo, Kept, Offer, Target};
     use crate::dlhelper::Cookie;
     use crate::sorting::Dirs;
 
@@ -235,9 +246,11 @@ mod imp {
         };
     }
 
-    /// The toolbar: a file or link dropped on it must not open in it.
-    pub fn no_drop(wv: &WebView) {
-        let _ = unsafe { wv.controller().cast::<ICoreWebView2Controller4>().and_then(|c| c.SetAllowExternalDrop(false)) };
+    pub fn can_back(wv: &WebView) -> bool {
+        flag(|b| unsafe { wv.controller().CoreWebView2().and_then(|c| c.CanGoBack(b)) })
+    }
+    pub fn title(wv: &WebView) -> String {
+        text(|p| unsafe { wv.controller().CoreWebView2().and_then(|c| c.DocumentTitle(p)) })
     }
 
     // ---- right-click menu
@@ -312,29 +325,6 @@ mod imp {
                 }
             }
             build(env, &page_items(&target, incognito), &list, &pick)
-        });
-    }
-
-    /// The toolbar view: `menu` holds the items for what was right-clicked there, set by its page.
-    /// Text boxes keep cut/copy/paste; everything else has no default menu.
-    pub fn ui_menu(wv: &WebView, menu: Arc<Mutex<Vec<Value>>>, pick: impl Fn(String) + 'static) {
-        let pick: Pick = Rc::new(pick);
-        let _ = on_menu(wv, move |env, args| unsafe {
-            let t = args.ContextMenuTarget()?;
-            if flag(|b| t.IsEditable(b)) {
-                return Ok(());
-            }
-            let list = args.MenuItems()?;
-            let mut n = 0;
-            list.Count(&mut n)?;
-            for i in (0..n).rev() {
-                list.RemoveValueAtIndex(i)?;
-            }
-            let items = menu.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
-            if items.is_empty() {
-                return args.SetHandled(true);
-            }
-            build(env, &items, &list, &pick)
         });
     }
 
@@ -445,6 +435,46 @@ mod imp {
         };
         if let (Err(_), Some(f)) = (r, done.take()) {
             f(Vec::new());
+        }
+    }
+
+    /// The cookies that end with the engine (most are kept on the disk by itself), of all websites.
+    pub fn session_cookies(wv: &WebView, done: impl FnOnce(Vec<Kept>) + 'static) {
+        let done = Cell::new(Some(done));
+        let h = GetCookiesCompletedHandler::create(Box::new(move |_, list| {
+            let mut out = Vec::new();
+            if let Some(l) = list {
+                let mut n = 0;
+                unsafe {
+                    let _ = l.Count(&mut n);
+                    for c in (0..n).filter_map(|i| l.GetValueAtIndex(i).ok()).filter(|c| flag(|b| c.IsSession(b))) {
+                        let mut site = COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX;
+                        let _ = c.SameSite(&mut site);
+                        out.push(Kept { name: text(|p| c.Name(p)), value: text(|p| c.Value(p)), domain: text(|p| c.Domain(p)), path: text(|p| c.Path(p)), secure: flag(|b| c.IsSecure(b)), http_only: flag(|b| c.IsHttpOnly(b)), site: site.0 });
+                    }
+                }
+            }
+            if let Some(f) = done.take() {
+                f(out);
+            }
+            Ok(())
+        }));
+        let _ = unsafe {
+            wv.controller().CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_2>()).and_then(|c| c.CookieManager()).and_then(|m| m.GetCookies(&HSTRING::new(), &h))
+        };
+    }
+
+    /// Gives them to an engine that has just begun, before its first website.
+    pub fn give_cookies(wv: &WebView, all: &[Kept]) {
+        let Ok(m) = (unsafe { wv.controller().CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_2>()).and_then(|c| c.CookieManager()) }) else { return };
+        for k in all {
+            let _: Result<()> = (|| unsafe {
+                let c = m.CreateCookie(&HSTRING::from(&k.name), &HSTRING::from(&k.value), &HSTRING::from(&k.domain), &HSTRING::from(&k.path))?;
+                c.SetIsSecure(k.secure)?;
+                c.SetIsHttpOnly(k.http_only)?;
+                c.SetSameSite(COREWEBVIEW2_COOKIE_SAME_SITE_KIND(k.site))?;
+                m.AddOrUpdateCookie(&c)
+            })();
         }
     }
 
@@ -597,7 +627,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{DlInfo, Offer};
+    use super::{DlInfo, Kept, Offer};
     use crate::dlhelper::Cookie;
     use crate::sorting::Dirs;
     use serde_json::Value;
@@ -607,13 +637,21 @@ mod imp {
     pub fn on_source(_: &WebView, _: impl Fn(String) + 'static) {}
     pub fn on_fullscreen(_: &WebView, _: impl Fn(bool) + 'static) {}
     pub fn go(_: &WebView, _: &str) {}
+    pub fn can_back(_: &WebView) -> bool {
+        false
+    }
+    pub fn title(_: &WebView) -> String {
+        String::new()
+    }
     pub fn on_failed(_: &WebView, _: impl Fn(String) + 'static) {}
-    pub fn no_drop(_: &WebView) {}
     pub fn page_menu(_: &WebView, _: bool, _: impl Fn(String) + 'static) {}
-    pub fn ui_menu(_: &WebView, _: Arc<Mutex<Vec<Value>>>, _: impl Fn(String) + 'static) {}
     pub fn set_muted(_: &WebView, _: bool) {}
     pub fn set_low(_: &WebView, _: bool) {}
     pub fn close(_: &WebView) {}
+    pub fn session_cookies(_: &WebView, done: impl FnOnce(Vec<Kept>) + 'static) {
+        done(Vec::new());
+    }
+    pub fn give_cookies(_: &WebView, _: &[Kept]) {}
     pub fn watch_downloads(_: &WebView, _: bool, _: impl Fn(DlInfo) + 'static, _: impl Fn(Offer) + 'static) {}
     pub fn set_fast_min(_: i64) {}
     pub fn first_id(_: u64) {}

@@ -144,7 +144,7 @@ function open(i){
 }
 $('fk').onchange=()=>{const s=S[cur];pic=s&&s.kind===$('fk').value?s.img:'';preview()};
 ['fn','fu','ft','fc'].forEach(i=>$(i).oninput=preview);
-$('cust').onclick=()=>{edit=!edit;$('werr').textContent='';draw()};
+$('cust').onclick=()=>{edit=!edit;$('werr').textContent='';draw();if(!edit)say('done')};
 $('cancel').onclick=()=>$('dlg').close();
 $('file').onclick=()=>{
   const f=document.createElement('input');f.type='file';f.accept='image/*';
@@ -218,7 +218,10 @@ window.__rbWall=async o=>{
   if(n!==turn)return;
   B.style.setProperty('--pic',o.still?'url("'+o.still+'")':'none');B.classList.toggle('wall',!!o.still);
   $('wdel').hidden=!o.still;$('wset').textContent=o.still?'Change wallpaper':'Choose wallpaper';if(!o.still)mv=null;play()};
-window.__rbEdit=()=>{edit=true;draw()};
+/* opened to change something: afterwards the browser shows its own home page again */
+let once=false;
+window.__rbEdit=i=>{if(i==null){edit=true;draw()}else{once=true;open(i)}};
+$('dlg').addEventListener('close',()=>{if(once&&!edit)say('done')});
 $('wdel').hidden=true;
 $('wset').onclick=()=>wallFile((d,kind,size)=>{$('werr').textContent='';say(kind?'wallm='+kind+'|'+size+'|'+d:'wall='+d)},m=>{$('werr').textContent=m},(n,b)=>say('wallp'+n+':'+b),m=>{$('wset').textContent=m||'Change wallpaper'});
 $('wdel').onclick=()=>say('wall=');
@@ -239,13 +242,13 @@ function film(src,o){
   if(o&&o.key){m.crossOrigin='anonymous';m.loop=false}
   m.style.visibility='hidden';
   m.addEventListener(v?'playing':'load',()=>{m.style.visibility='';document.body.classList.add('film')},{once:true});
-  m.addEventListener('error',()=>{if(m!==mel)return;const k=mv;if(k.make){giveUp();stopMove();mv=k;return play()}stopMove();if(old)mv=null;else{old=true;mv=k;play()}});
+  m.addEventListener('error',()=>{if(m!==mel)return;const k=mv;if(k.make){giveUp();stopMove();mv=k;return play()}stopMove();if(old){mv=null;say('wallbad')}else{old=true;mv=k;play()}});
   m.src=src;$('wallm').append(m);play()}
-/* The user wants it smaller or with fewer pictures a second (Settings), or it is a GIF, which costs far more
-   memory than a video. It is filmed once while it plays here, and from then on that film is the wallpaper. */
-function endMake(){const m=mk;mk=null;$('wnote').textContent='';if(m&&m.rec&&m.rec.state!=='inactive')m.rec.stop();if(mel&&mel.play)mel.loop=true}
-/* no need for it, or not possible: the original stays */
-function giveUp(){const m=mv.make;if(!m)return;delete mv.make;endMake();say('walls='+mv.id+'|'+m.key+'|0|0')}
+/* Interust plays moving wallpapers itself, without the web engine, from a row of pictures (film.rs). They are
+   made here once, while the video plays: every picture goes over at once and is not kept. */
+function endMake(){mk=null;$('wnote').textContent='';if(mel&&mel.play)mel.loop=true}
+/* not possible: the web engine plays it */
+function giveUp(){const m=mv.make;if(!m)return;delete mv.make;endMake();say('filmd='+mv.id+'|'+m.key+'|0|0')}
 /* Gives the function that puts a picture on the canvas, made smaller. A picture of a video goes by way of plain
    pixels: drawImage keeps its own copy of every one for a while, hundreds of MB. */
 function lens(c){
@@ -259,61 +262,49 @@ function lens(c){
       if(!img){mid=document.createElement('canvas');mid.width=w;mid.height=h;y=mid.getContext('2d',{alpha:false,willReadFrequently:true});img=new ImageData(w,h)}
       await f.copyTo(img.data,{format:'RGBA'});y.putImageData(img,0,0);draw(mid)}
     catch(e){plain=true;draw(s)}finally{f.close()}}}
-/* `rate`: a computer that is too slow to film at full speed gets it played slower, and the film's clock is set right after */
+/* `rate`: a computer that is too slow for full speed gets it played slower */
 function make(o,rate=1){
-  const me=mk={o,go(){},want:0};
+  const me=mk={o,go(){},want:0,n:0};let wait=null;
   const camera=(w,h,secs)=>{
-    const z=o.q?Math.min(1,o.q/Math.min(w,h)):1,c=document.createElement('canvas'),even=n=>Math.max(2,2*Math.round(n*z/2));c.width=even(w);c.height=even(h);
-    const x=lens(c),s=c.captureStream(0),t=s.getVideoTracks()[0],out=[];
-    const type=['video/webm;codecs=vp9','video/webm;codecs=vp8'].find(k=>MediaRecorder.isTypeSupported(k));
-    const rec=me.rec=new MediaRecorder(s,{mimeType:type,videoBitsPerSecond:Math.round(Math.min(c.width*c.height*Math.min(o.fps||30,30)*.15,2.4e8/secs)*rate)});
-    rec.ondataavailable=e=>out.push(e.data);let next=0;me.z=z;
-    let wait=false;me.shot=async(src,at)=>{$('wnote').textContent='Making the wallpaper lighter: '+Math.min(99,Math.round(100*at/secs))+'%';
-      if(at<next-.008)return;me.want++;next=o.fps?Math.max(next+1/o.fps,at):0;if(wait)return;wait=true;try{await x(src)}finally{wait=false}t.requestFrame()};
-    me.end=()=>new Promise(ok=>{rec.onstop=()=>ok(new Blob(out,{type:'video/webm'}));rec.stop()});return c};
+    const room=3.6e8/Math.max(1,secs*o.fps),z=Math.min(1,o.q/Math.min(w,h),Math.sqrt(room/.05/(w*h))),c=document.createElement('canvas'),even=n=>Math.max(2,2*Math.round(n*z/2));c.width=even(w);c.height=even(h);
+    const x=lens(c);let next=0,q=.82;me.secs=secs;
+    const shot=async(src,at)=>{await x(src);const b=await new Promise(k=>c.toBlob(k,'image/jpeg',q));if(mk!==me)return;if(!b)throw 0;
+      q=b.size>room?Math.max(.4,q-.05):Math.min(.82,q+.01);
+      const t=await new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.slice(r.result.indexOf(',')+1));r.onerror=no;r.readAsDataURL(b)});
+      if(mk===me)say('film'+me.n+++':'+Math.round(at*1000)+':'+t)};
+    me.shot=async(src,at)=>{$('wnote').textContent='Getting the wallpaper ready: '+Math.min(99,Math.round(100*at/secs))+'%';
+      if(at<next-.008)return;me.want++;next=Math.max(next+1/o.fps,at);if(wait)return;try{await(wait=shot(src,at))}finally{wait=null}};
+    return c};
   const done=async()=>{
-    const raw=new Uint8Array(await(await me.end()).arrayBuffer());if(mk!==me)return;
-    const n=clock(raw,rate);
-    if(n<me.want*.85&&rate>.2){const k=mv;stopMove();mv=k;busy=true;return make(o,rate/2)}
-    const b=new Blob([raw],{type:'video/webm'});
-    if(n<Math.max(2,me.want*.6)||b.size>40*1048576)throw 0;
-    if(me.show)me.show(b);
+    await wait;if(mk!==me)return;
+    if(me.n<me.want*.85&&rate>.2){const k=mv;stopMove();mv=k;busy=true;return make(o,rate/2)}
+    if(me.n<Math.max(1,me.want*.6))throw 0;
     $('wnote').textContent='';
-    /* this page is replaced then, so not in the middle of something */
+    /* this page ends then, so not in the middle of something */
     while($('q').value||edit||$('dlg').open||document.hidden){await new Promise(k=>setTimeout(k,700));if(mk!==me)return}
-    await cut(b,(n,p)=>say('wallp'+n+':'+p),()=>{});if(mk===me)say('walls='+mv.id+'|'+o.key+'|'+b.size+'|'+(document.hasFocus()?1:0))};
+    say('filmd='+mv.id+'|'+o.key+'|'+me.n+'|'+Math.max(20,Math.round(me.secs*1000)))};
   const no=()=>{if(mk!==me)return;giveUp();if(!mel||!mel.play){stopFilm();film(mv.src)}};
   if(mv.k==='image/gif')return gifFilm(me,camera,done,no,rate).catch(no);
   film(mv.src,o);const m=mel;m.defaultPlaybackRate=m.playbackRate=rate;
   m.addEventListener('loadedmetadata',()=>{if(mk!==me)return;try{
-    if(!(m.duration>0&&m.duration<=600)||!o.fps&&o.q>=Math.min(m.videoWidth,m.videoHeight))return giveUp();
-    camera(m.videoWidth,m.videoHeight,m.duration);me.rec.start(1000);me.go=on=>{const r=me.rec;if(r.state==='recording'&&!on)r.pause();else if(r.state==='paused'&&on)r.resume()};
-    const f=(_,i)=>{if(mk!==me||me.rec.state==='inactive')return;me.shot(m,i.mediaTime).catch(no);m.requestVideoFrameCallback(f)};m.requestVideoFrameCallback(f)}catch(e){giveUp()}});
-  m.addEventListener('ended',()=>{if(mk!==me||!me.rec)return;m.loop=true;m.playbackRate=1;const fps=m.getVideoPlaybackQuality().totalVideoFrames/m.duration;m.play().catch(()=>{});
-    /* it had no more pictures a second than that anyway */
-    if(me.z===1&&fps<=o.fps*1.1)return giveUp();me.want=Math.min(fps,o.fps||fps)*m.duration;done().catch(no)})}
-/* counts the pictures in a film (WebM) and sets the length of its unit of time */
-function clock(b,rate){
-  let n=0,p=0;const num=keep=>{let l=1,m=128;while(l<8&&!(b[p]&m)){l++;m>>=1}let v=keep?b[p]:b[p]&m-1,all=v===m-1;for(let i=1;i<l;i++){v=v*256+b[p+i];all=all&&b[p+i]===255}p+=l;return all&&!keep?-1:v};
-  while(p<b.length){const id=num(true),z=num(false);
-    if(id===0x18538067||id===0x1f43b675||id===0x1549a966)continue;
-    if(id===0xa3||id===0xa0)n++;
-    if(id===0x2ad7b1){let v=0;for(let i=0;i<z;i++)v=v*256+b[p+i];v=Math.round(v*rate);for(let i=z-1;i>=0;i--){b[p+i]=v&255;v=v>>>8}}
-    if(z<0)break;p+=z}
-  return n}
+    if(!(m.duration>0&&m.duration<=600))return giveUp();
+    camera(m.videoWidth,m.videoHeight,m.duration);
+    const f=(_,i)=>{if(mk!==me||m.loop)return;me.shot(m,i.mediaTime).catch(no);m.requestVideoFrameCallback(f)};m.requestVideoFrameCallback(f)}catch(e){giveUp()}});
+  m.addEventListener('ended',()=>{if(mk!==me||!me.shot)return;m.loop=true;m.playbackRate=1;const fps=m.getVideoPlaybackQuality().totalVideoFrames/m.duration;m.play().catch(()=>{});
+    me.want=Math.min(fps,o.fps)*m.duration;done().catch(no)})}
 function stopFilm(){const m=mel;mel=null;if(m)m.remove();document.body.classList.remove('film')}
 async function gifFilm(me,camera,done,no,rate){
   const G=gif(new Uint8Array(await(await fetch(mv.src)).arrayBuffer()));if(mk!==me)return;busy=false;
-  const n=G.f.length;if(n<2||me.o.key==='0-0'&&G.w*G.h*4*n<3e7)throw 0;
+  const n=G.f.length;if(!n)throw 0;
   const secs=G.f.reduce((a,f)=>a+f.d,0);if(secs>600)throw 0;
   const s=document.createElement('canvas');s.width=G.w;s.height=G.h;const x=s.getContext('2d'),out=document.createElement('canvas'),y=out.getContext('2d',{alpha:false}),bg=getComputedStyle(document.body).getPropertyValue('--bg');out.width=G.w;out.height=G.h;
-  mel=camera(G.w,G.h,secs);$('wallm').append(mel);document.body.classList.add('film');me.rec.start(1000);
+  mel=camera(G.w,G.h,secs);$('wallm').append(mel);document.body.classList.add('film');
   let i=0,t=0,from=performance.now(),on=true,timer=0;
   const step=()=>{if(mk!==me||!on)return;try{
     if(i===n)return over();
     G.next(i,x);y.fillStyle=bg;y.fillRect(0,0,G.w,G.h);y.drawImage(s,0,0);me.shot(out,t).catch(no);t+=G.f[i++].d;timer=setTimeout(step,Math.max(0,from+t*1000/rate-performance.now()))}catch(e){no()}};
-  const over=()=>{me.go=()=>{};me.show=b=>{stopFilm();murl=URL.createObjectURL(b);film(murl,{})};done().catch(no)};
-  me.go=v=>{if(v===on)return;on=v;clearTimeout(timer);if(v){me.rec.resume();from=performance.now()-t*1000/rate;step()}else me.rec.pause()};
+  const over=()=>{i=t=0;from=performance.now();rate=1;if(me.shot.over)return step();const c=mel,z=c.getContext('2d');me.shot=async src=>z.drawImage(src,0,0,c.width,c.height);me.shot.over=1;done().catch(no);if(n>1)step()};
+  me.go=v=>{if(v===on)return;on=v;clearTimeout(timer);if(v){from=performance.now()-t*1000/rate;step()}};
   step();play()}
 /* reads a GIF: w, h, its pictures f (d: seconds), and next(i, context) paints picture i over the one before */
 function gif(b){

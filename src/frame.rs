@@ -7,9 +7,10 @@ mod win {
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::WM_NCCALCSIZE;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_NCCALCSIZE, WM_SETFOCUS};
 
     static FULL: AtomicBool = AtomicBool::new(false);
+    thread_local!(static FOCUS: std::cell::OnceCell<Box<dyn Fn()>> = const { std::cell::OnceCell::new() });
 
     /// Has to be told before the window changes.
     pub fn full(on: bool) {
@@ -20,11 +21,21 @@ mod win {
         if m == WM_NCCALCSIZE && FULL.load(Ordering::Relaxed) {
             return LRESULT(0); // no frame: the inside is as large as the window
         }
-        DefSubclassProc(h, m, w, l)
+        let r = DefSubclassProc(h, m, w, l);
+        if m == WM_SETFOCUS {
+            FOCUS.with(|f| {
+                if let Some(f) = f.get() {
+                    f()
+                }
+            });
+        }
+        r
     }
 
-    /// Once, after the window has been made: whoever comes last is asked first.
-    pub fn listen(hwnd: isize) {
+    /// Once, after the window has been made: whoever comes last is asked first. `focus`: the window
+    /// itself has got the keyboard, which can do nothing with it.
+    pub fn listen(hwnd: isize, focus: impl Fn() + 'static) {
+        FOCUS.with(|f| drop(f.set(Box::new(focus))));
         let _ = unsafe { SetWindowSubclass(HWND(hwnd as *mut _), Some(heard), 72, 0) };
     }
 }
@@ -34,4 +45,4 @@ pub use win::{full, listen};
 #[cfg(not(windows))]
 pub fn full(_: bool) {}
 #[cfg(not(windows))]
-pub fn listen(_: isize) {}
+pub fn listen(_: isize, _: impl Fn() + 'static) {}

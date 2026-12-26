@@ -4,6 +4,7 @@ A fast web browser for Windows 10 and 11 (64-bit) that uses little memory.
 
 **[Download Interust](../../releases/latest/download/Interust-Setup.exe)** and open the file. It installs for you only, so no administrator password is needed, and it keeps itself up to date.
 
+- Written in Rust. Only websites use the web engine of Windows (WebView2), so with none open it needs very little memory
 - Blocks ads, trackers, popups and redirects to ads
 - Installs extensions from the Chrome Web Store
 - Fast downloads in several parts, with a queue and a speed limit

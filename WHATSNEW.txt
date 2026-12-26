@@ -1,3 +1,12 @@
+0.24.0
+- The toolbar, the home page and all screens of Interust are part of the program itself now and no longer web pages. With no website open, Interust needs much less memory.
+- When you go back to the home page or close the last website, its memory is given back after a few seconds.
+- Moving wallpapers need about as little memory as a still picture.
+- Customize opens right on the home page: change, add, remove and drag sites, and choose a wallpaper.
+- History, Bookmarks, Downloads, Settings and Extensions open at once and work with the keyboard. In History, just type to search.
+- Memory (press the MB number) shows what needs how much.
+- A clear message when an extension cannot be fetched from the Chrome Web Store.
+
 0.18.4
 - Moving wallpapers: choose an MP4, WebM or GIF for the home page, with Customize or in Settings under Appearance. They stop while Interust is minimized or another program is in front.
 - Wallpapers need much less memory, and give it back when you remove them.

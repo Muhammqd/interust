@@ -19,7 +19,7 @@ compatibility, no video.)
 - `src/lists.rs` - built-in ad and tracker domain lists.
 - `src/webstore.rs` - Web Store link parsing, .crx download/verify/unpack (platform independent, unit tested).
 - `src/chrome_ext.rs` - WebView2 extension API wrapper.
-- `assets/ui.html` - the browser interface (tab strip, toolbar, settings/history/bookmarks/downloads/extensions panels). Plain HTML/JS.
+- `assets/ui.html` - (gone since 0.23.0) the browser interface as a web page. Now `native.rs` (toolbar, home page) and `screens.rs`/`settings.rs` (big screens).
 - `assets/start.html` - new-tab page (theme variables are substituted by Rust).
 - `assets/page.js` - script injected into every page and frame before page scripts run: shields (request blocking,
   fingerprint protection, cookie/script blocking), YouTube ad skipping and quality cap, translation bar,
@@ -337,3 +337,73 @@ Windows still calls the window maximized in full screen, and tao 0.30 then keeps
 (WM_NCCALCSIZE, rcWork). `frame.rs` answers that message first while full screen is on (`frame::full`, told before
 `set_fullscreen`). Seen and checked with the real tao in Wine with a 48 pixel "taskbar": inside 1920x1032 before,
 1920x1080 now; also for F11, after minimizing, and back to maximized and normal.
+
+## Version 0.19.0 (test): the toolbar and the home page in Rust
+
+A copy of 0.18.4 in a folder of its own (`interust-rust`), with its own data folder, mutex and window title (`APP` in main.rs), so that both can run side by side.
+
+- `native.rs`: toolbar, tabs, three-dots row, notes, download bar, home page. Three child windows (bar, home, shelf). They speak the language of ui.html: `native::call("state", ...)` where `rb.state(...)` was, and they send the same `{"c": ...}` commands as `UserEvent::Ui`. `arrange()` works out where everything is, `draw_*` paints it, `press/release` find what was clicked. Both text boxes are ordinary Windows EDIT controls, so selecting, undo and right-to-left work by themselves.
+- `paint.rs`: shapes by tiny-skia, text by DirectWrite (IDWriteTextLayout with a renderer of its own). Pictures are made only while painting. One IDWriteBitmapRenderTarget is kept and made small after use: a new one for each painting leaked in Wine.
+- `menu.rs`: right-click menus and the box that asks for a group's name. `pics.rs`: logos and still wallpaper (WebP: image-webp, SVG: resvg, the rest: WIC).
+- main.rs: `Tab.webview` is a `View` that may be empty; `Tab.home` says what a tab without a website shows (Own / Web); `from_home`: Back leads to the home page; `pending`: a new page is shown only when it has something to show. `open_page` gives the tab a new number, so that late messages of the old page do not count. The last page that is closed becomes `helper` for two minutes (sign-ins of the session), then the engine ends (`rest`).
+- ui.html is only the big screens now (`body.only`), made by `open_ui` when needed and dropped 20 seconds after use. start.html is used for moving wallpapers and for changing the home page (`__rbEdit`, answers `home:done`).
+- Tested in Wine with a stand-in for the web engine (pages are coloured windows). NOT tested with the real WebView2.
+
+## Version 0.19.1 (test): moving wallpapers without the web engine
+He showed 496 MB, then 165 MB, with a moving wallpaper on the Rust home page: the engine was started for it.
+- `film.rs`: the player. `wallpaper.film` is a row of JPEGs with their times (format at the top of the file); one thread reads one picture at a time from the disk, unpacks it (zune-jpeg), scales it over the page, lays the veil and what lies above over it (`paint::over`: the parts painted on black and on white give the transparency) and tells the home window (`FILM`), which only copies it to the screen. It stops while Interust is not in front or minimized, and ends when the home page is not seen.
+- Made once by start.html (`make`, `gifFilm`): every picture goes over at once as `film<n>:<ms>:<base64>` into `film.part`, at the end `filmd=id|key|count|ms` (count 0: not possible). `film_piece` and `film_made` check order, JPEG start and total size (400 MB; the page lowers quality and size of long videos). A computer that is too slow plays the video slower and begins again. Two home pages at once: the later one wins, the other begins anew.
+- `film_ready` / `web_home`: with a whole film for the present "q-fps" the home page is ours; without one it is a web page that makes it. `wall_made`: "q-fps", or "xq-fps" if it could not be made (then the engine plays it). 0 stands for 1080p and 30 fps. Moving WebP: always the engine.
+- `visited`: if no website was opened since the engine began, it ends at once instead of after two minutes.
+- `wallpaper.small`, `walls=` and MediaRecorder are gone (the normal version still has them).
+
+## Version 0.19.2 (test): Customize in Rust, films without the web engine
+His words: the logos on the home page are missing, and Customize "takes us to a different site, it loads".
+- Logos: `Canvas::image` with round corners moved the picture twice when only a part of the window was painted (`fill_path` applies the transform to the shader too), so only a corner of it was seen. This hit every logo over a film, and any logo after hovering.
+- Customize is a state of the home page (`editing` in native.rs: x buttons `Rm`, dragging `drag` -> `home_move`, `WallSet`, `WallDel`). It ends with Done, Esc, another tab, or when the home page is left. `form.rs`: the box for a site; it answers `home_set`. `pics::square` makes the icon from the user's picture, `pics::new_wallpaper` the still wallpaper (turned as the camera says, no larger than the screen).
+- `maker.rs`: `interust --make-film ...`, a process of its own below normal priority, makes the film: videos by Media Foundation (NV12, else RGB32), GIF by `gif`, WebP by `image-webp`; JPEG by `jpeg-encoder`. Its memory goes back at the end and a bad file or codec cannot take the browser along; 30 seconds without a word and it is ended.
+- main.rs: `choose_wallpaper` -> `take_wallpaper` -> `make_film` -> `on_film`. The old wallpaper stays until the new one is complete. `check_film` starts one at the start of Interust and after a change of quality; until then the film from before plays on. `source.*` and `film.part` are only there meanwhile.
+- `wall_made`: "q-fps" made; "xq-fps" Windows could not read it, so the home page is a web page that tries (start.html, as in 0.19.1); "zq-fps" that did not work either, so the engine plays it as it is. If it cannot be played at all the page says `wallbad` and it is taken away.
+- Turned videos (held upright with a phone) go to the web engine.
+
+## Version 0.19.3 (test): memory after going back to the home page
+He showed 84 MB on the home page after a search and Back.
+- Cause: `go_active("back")` kept the page behind the home page for Forward, without an end, so the engine never ended.
+- Now `Tab::left`/`fwd`: the page is muted and waits `WAIT` (6 s) for Forward, then `rest` closes it; Forward later opens the address again. The last page waits another `WAIT` as `helper` (it was two minutes), then the engine ends.
+- `wvext::session_cookies`/`give_cookies`: cookies that end with the engine are kept in memory (`kept`, never on the disk, never from incognito) and given to the next engine before its first website, which is why that page is made without an address (`later`).
+- `engine_over` -> `tidy` -> `give_back`: empties the heaps of our own process once after the engine has ended.
+
+## Version 0.20.0 (test): step 1 of the big screens in Rust
+The order agreed with him: 1. History, Bookmarks, Memory, Statistics; 2. Downloads and Add links; 3. Settings and the first setup; 4. Extensions. He gets a test version after each step.
+- `screens.rs`: one child window in the place of the page (`show`), for all screens. `build` makes a list of parts (`El`: place, kind, what it does) from `data`; scrolling, keyboard, mouse, menus and painting are shared. A new screen needs its name in `knows`, a branch in `build`, and its data from main.rs (`push_lists`, `push_parts`).
+- main.rs: `panel_ours()` is true for them. `toggle_panel` does not start the engine then, `panel_away` is false at once, `focus_page` gives them the keyboard, and `rest` ends a web page of the other screens that is still there.
+- Shared with native.rs: `key` (shortcuts, Esc), `word_back`, `edit_menu`, `popup`, `at_edge`, `hint`.
+- The dates are made in stats.rs (`last_days`, `when`, `long_date`), the clock as set in Windows (`system::clock`).
+- Their web versions were taken out of ui.html.
+
+## Version 0.21.0 (test): step 2, Downloads and Add links in Rust
+- `src/links.rs`: the list of "Download many links" and what is read from pasted text (was `rb.G`, `readLinks` in ui.html), with unit tests. `src/screens.rs`: new kinds of parts (`Pri, Select, Chip, Edit, Card, CardBtn, Link`), actions (`Focus, Menu, Links`) and two text boxes (`edits`: 0 search, 1 pasted links).
+- A download looks the same in the bar and in the list: `native::draw_card/card_text/card_buttons/card_ctx`.
+- New numbers go through `Screen::patch`: only the cards that changed are painted; anything else that changes builds the list anew.
+- `push_dl` sends the list only while Downloads is open. ui.html has neither page any more; `rb.types` stays for Settings.
+- `system::downloads_dir()`: the folder without asking the engine. Starting a download still starts the engine for a moment (cookies, user agent). `need_engine` gives the kept session cookies to the helper page too, and they stay due for the first website.
+
+## Version 0.22.0 (test): step 3, Settings and the first setup in Rust
+- `src/settings.rs`: what is on both screens, line by line (`Page::row/late/under`, `Part` = what is at the right). `src/values.rs`: numbers of sliders and times of the day, with unit tests. Presets and languages are in settings.rs.
+- `src/screens.rs`: new parts `Toggle, Slider, Dot, Preset, Color, Note`; actions `Once` ("Done" for 4 s), `Slide, Color, Skip`; six text boxes (`KEY, REGION, FROM, TO`), kept by `keep()` with Enter, when left, and when the screen closes. `vals` is what is saved, so that a new state never overwrites what is being typed.
+- A slider that is held repaints only itself and is kept when let go. `Range::low`: the page cap is 0 or at least 512.
+- `call("state")` keeps the settings only while one of the two is open, `call("update")` what is known about updates (`push_update`, also on opening).
+- `was`: the theme before the setup; Skip brings it back. Esc leaves the setup, too.
+- Menus: a `true`/`false` at the third place of an item gives it a tick or room for one (menu.rs `ticks`).
+- ui.html is only Extensions now.
+
+## Version 0.23.0 (test): step 4, Extensions in Rust; ui.html is gone
+- `Screen::build_extensions`, part `Ext`, actions `Ask` (yes/no, No is ready) and `Store`, text box `STORE`.
+- Taken out of main.rs: the web view of the screens (`open_ui`, `ui_js`, `UI_THERE`, `panel_bounds`...). Only websites, the engine's fallback for wallpapers (start.html) and `helper` are web views now, and none of them may send commands of the toolbar any more except the few words in bridge.rs.
+- `settings.crx_off`/`crx_seen`: which store extensions are off, as WebView2 last said (`CrxState`), so that the list opens without the engine. Only the very first time it is asked. `crx_want`: what was just switched, shown until the engine says the same (at most 8 s).
+- Switching starts the engine for a moment (`need_engine`), because only the profile knows. `set_enabled` answers whether the profile knows the extension; if not, `CrxMissing` adds the folder again.
+
+## Version 0.24.0: the Rust version is the normal Interust
+- The test project (`interust-rust`, 0.19 to 0.23, never published) became the normal one: name `interust`, data in `%APPDATA%\Interust` and `%LOCALAPPDATA%\Interust\WebView2`, window title, mutex and tray as before, so an update from 0.18.4 keeps everything. The 0.18.4 `wallpaper.small` is deleted; a moving wallpaper is made ready anew at the first start.
+- WHATSNEW: the notes of the test versions are put together under 0.24.0, because the first paragraph is what people see.
+- maker.rs `media`: mfplat.dll and mfreadwrite.dll are looked up when needed. The "N" editions of Windows do not have them, and with ordinary imports Interust would not start there at all. The web engine plays moving wallpapers on them.

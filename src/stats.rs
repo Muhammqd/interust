@@ -68,9 +68,81 @@ impl Stats {
     }
 }
 
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEK: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+
+/// Days since 1970-01-01, and back.
+fn day_no(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+fn date_of(n: i64) -> (i64, i64, i64) {
+    let z = n + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + (m <= 2) as i64, m, doy - (153 * mp + 2) / 5 + 1)
+}
+/// `2026-12-23`
+fn read(day: &str) -> Option<(i64, i64, i64)> {
+    let mut p = day.splitn(3, '-').map(|x| x.parse::<i64>().ok());
+    let d = (p.next()??, p.next()??, p.next()??);
+    ((1..=12).contains(&d.1) && (1..=31).contains(&d.2)).then_some(d)
+}
+
+pub struct Day {
+    /// as in `Stats::days`
+    pub key: String,
+    /// `Wed, Dec 23`
+    pub label: String,
+    pub day: i64,
+    pub month: &'static str,
+}
+/// The last `n` days up to `today`.
+pub fn last_days(today: &str, n: i64) -> Vec<Day> {
+    let Some((y, m, d)) = read(today) else { return Vec::new() };
+    let last = day_no(y, m, d);
+    (last - n + 1..=last)
+        .map(|k| {
+            let (y, m, d) = date_of(k);
+            let month = &MONTHS[m as usize - 1][..3];
+            Day { key: format!("{y:04}-{m:02}-{d:02}"), label: format!("{}, {month} {d}", WEEK[k.rem_euclid(7) as usize]), day: d, month }
+        })
+        .collect()
+}
+/// `December 23, 2026`
+pub fn long_date(day: &str) -> String {
+    read(day).map_or(day.to_string(), |(y, m, d)| format!("{} {d}, {y}", MONTHS[m as usize - 1]))
+}
+/// `Dec 23, 14:05`, from seconds since 1970.
+pub fn when(t: u64) -> String {
+    let (m, d, h, min) = crate::system::local(t);
+    format!("{} {d}, {}", &MONTHS[(m.clamp(1, 12) - 1) as usize][..3], crate::system::clock(h, min))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn days() {
+        for n in -800_000..800_000 {
+            let (y, m, d) = date_of(n);
+            assert_eq!(day_no(y, m, d), n);
+        }
+        assert_eq!((date_of(0), day_no(2000, 3, 1)), ((1970, 1, 1), 11_017));
+        let l = last_days("2028-03-02", 14);
+        assert_eq!((l.len(), l[0].key.as_str(), l[11].key.as_str(), l[13].label.as_str()), (14, "2028-02-18", "2028-02-29", "Thu, Mar 2"));
+        assert_eq!(last_days("2026-12-26", 1)[0].label, "Sat, Dec 26");
+        assert_eq!(long_date("2026-12-05"), "December 5, 2026");
+        assert!(last_days("nonsense", 14).is_empty() && long_date("") == "");
+    }
+
     #[test]
     fn counts_and_forgets() {
         let mut s = Stats::default();

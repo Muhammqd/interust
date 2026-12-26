@@ -85,15 +85,17 @@ mod imp {
         });
     }
 
-    pub fn set_enabled(wv: &WebView, id: String, on: bool, done: impl FnOnce() + 'static) {
-        each(wv, move |all| {
-            if let Some(x) = all.iter().find(|x| id_of(x) == id) {
+    /// `done(false)`: the profile does not know this extension.
+    pub fn set_enabled(wv: &WebView, id: String, on: bool, done: impl FnOnce(bool) + 'static) {
+        each(wv, move |all| match all.iter().find(|x| id_of(x) == id) {
+            Some(x) => {
                 let h = BrowserExtensionEnableCompletedHandler::create(Box::new(move |_| {
-                    done();
+                    done(true);
                     Ok(())
                 }));
                 let _ = unsafe { x.Enable(on, &h) };
             }
+            None => done(false),
         });
     }
 
@@ -122,8 +124,8 @@ mod imp {
     pub fn list(_: &WebView, done: impl FnOnce(Vec<(String, bool)>) + 'static) {
         done(Vec::new());
     }
-    pub fn set_enabled(_: &WebView, _: String, _: bool, done: impl FnOnce() + 'static) {
-        done();
+    pub fn set_enabled(_: &WebView, _: String, _: bool, done: impl FnOnce(bool) + 'static) {
+        done(true);
     }
     pub fn remove(_: &WebView, _: String, done: impl FnOnce() + 'static) {
         done();

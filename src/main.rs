@@ -5,10 +5,26 @@ mod bridge;
 mod chrome_ext;
 mod dlhelper;
 mod engine;
+#[cfg(windows)]
+mod film;
+mod form;
 mod frame;
+mod maker;
 mod front;
 mod homepage;
 mod lists;
+#[cfg(windows)]
+mod menu;
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+mod paint;
+#[cfg(windows)]
+mod pics;
+#[cfg(windows)]
+mod links;
+mod screens;
+mod settings;
 mod popups;
 mod sorting;
 mod stats;
@@ -16,14 +32,16 @@ mod system;
 mod translate;
 mod tray;
 mod update;
+mod values;
 mod webstore;
 mod wvext;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,12 +65,11 @@ const PAD: f64 = 0.0;
 /// the note above a page that has just gone full screen
 const FS_NOTE_H: f64 = 38.0;
 const STRIP_H: f64 = 14.0;
-/// Height of the three-dots menu row; ui.html uses the same number.
+/// Height of the three-dots menu row (as in native.rs).
 const MENU_H: f64 = 46.0;
-/// Height of the download bar at the bottom; ui.html uses the same number.
+/// Height of the download bar at the bottom (as in native.rs).
 const SHELF_H: f64 = 60.0;
 
-const UI_HTML: &str = include_str!("../assets/ui.html");
 const START_HTML: &str = include_str!("../assets/start.html");
 const PAGE_JS: &str = include_str!("../assets/page.js");
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon64.rgba");
@@ -62,9 +79,6 @@ const ENGINES: [(&str, &str); 4] = [
     ("Google", "https://www.google.com/search?q="),
     ("Bing", "https://www.bing.com/search?q="),
     ("Brave Search", "https://search.brave.com/search?q="),
-];
-const LANGS: [&str; 16] = [
-    "en", "ar", "ckb", "ku", "fa", "tr", "fr", "es", "de", "ru", "hi", "pt", "it", "ja", "ko", "zh-CN",
 ];
 const GROUP_COLORS: [&str; 8] = [
     "#8ab4f8", "#f28b82", "#fdd663", "#81c995", "#c58af9", "#78d9ec", "#ff8bcb", "#fcad70",
@@ -121,7 +135,7 @@ struct Settings {
     /// at most so many lines, and pictures a second; 0: as it is
     wall_q: u16,
     wall_fps: u8,
-    /// for which "q-fps" wallpaper.small was made; with "!" in front: that one is not needed
+    /// for which "q-fps" wallpaper.film was made; with "x" in front: that one could not be made
     wall_made: String,
     /// sites that may open popups
     popup_sites: Vec<String>,
@@ -144,6 +158,9 @@ struct Settings {
     clear_pending: bool,
     ext_off: Vec<String>,
     ext_seeded: bool,
+    /// store extensions that are off, as the web engine last said; `crx_seen`: it has been asked
+    crx_off: Vec<String>,
+    crx_seen: bool,
     /// where downloads are saved; empty = the normal Downloads folder
     dl_dir: String,
     /// fetch big files in several parts at once, through the download helper
@@ -205,6 +222,8 @@ impl Default for Settings {
             clear_pending: false,
             ext_off: Vec::new(),
             ext_seeded: false,
+            crx_off: Vec::new(),
+            crx_seen: false,
             dl_dir: String::new(),
             dl_fast: true,
             dl_conns: 8,
@@ -264,6 +283,34 @@ struct Download {
     secs: f64,
     #[serde(skip)]
     sample: (Instant, i64),
+}
+
+const BAD_FILM: &str = "That video cannot be played here. MP4 (H.264) and WebM work.";
+/// Stands for the still picture of a video until there is one: a single dark point.
+const NO_STILL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYGD4DwABDAEAhQf0TwAAAABJRU5ErkJggg==";
+
+/// A picture from the first second of a film, for wallpaper.txt.
+fn still_of(film: &Path) -> Option<String> {
+    let s = format!("data:image/jpeg;base64,{}", webstore::base64(&film::still(film, 500)?));
+    homepage::is_wallpaper(&s).then_some(s)
+}
+/// What a film is made from.
+fn film_source(kind: &str) -> PathBuf {
+    data_dir().join(match kind {
+        "video/mp4" => "source.mp4",
+        "video/webm" => "source.webm",
+        "image/gif" => "source.gif",
+        _ => "source.webp",
+    })
+}
+/// How long a page that is not seen any more waits before it is closed, and the engine after the last one.
+const WAIT: Duration = Duration::from_secs(6);
+
+fn film_part() -> PathBuf {
+    data_dir().join("film.part")
+}
+fn film_file() -> PathBuf {
+    data_dir().join("wallpaper.film")
 }
 
 /// Moves a film whose pieces have all come in to its place, if it is what the page says it is.
@@ -494,6 +541,8 @@ fn part_of(cmd: &[String]) -> &'static str {
     let has = |s: &str| cmd.iter().any(|a| a.contains(s));
     if has(engine::ARG) {
         "download"
+    } else if has(maker::ARG) {
+        "film"
     } else if has("--extension-process") {
         "ext"
     } else if has("--type=renderer") {
@@ -559,6 +608,22 @@ fn trim_working_set(pids: &[u32]) {
 }
 #[cfg(not(windows))]
 fn trim_working_set(_pids: &[u32]) {}
+
+/// After the web engine has ended: what it left behind in our own process goes back to Windows.
+#[cfg(windows)]
+fn give_back() {
+    use windows::Win32::System::Memory::{GetProcessHeaps, HeapCompact, HEAP_FLAGS};
+    let mut h = [windows::Win32::Foundation::HANDLE::default(); 64];
+    unsafe {
+        let n = GetProcessHeaps(&mut h) as usize;
+        for h in h.iter().take(n) {
+            HeapCompact(*h, HEAP_FLAGS(0));
+        }
+    }
+    trim_working_set(&[std::process::id()]);
+}
+#[cfg(not(windows))]
+fn give_back() {}
 
 /// Private working set of a process in bytes (what Task Manager's Memory column shows).
 #[cfg(windows)]
@@ -903,6 +968,8 @@ enum UserEvent {
     /// the home page changed its list of sites
     Home(u64, String),
     HomeLogo(String, Option<String>),
+    /// from the process that makes the film of a wallpaper, and its number
+    Film(u64, maker::Word),
     TrDone(u64, String, Result<Vec<String>, String>),
     NewTabFrom(u64, String),
     /// this tab was stopped from going there
@@ -929,6 +996,8 @@ enum UserEvent {
     CrxReady(Result<webstore::Package, String>),
     CrxAdded(String, String, Result<(), String>),
     CrxChanged,
+    /// the web engine does not know an extension that is to be on
+    CrxMissing(String),
     CrxState(Vec<(String, bool)>),
 }
 
@@ -950,9 +1019,68 @@ struct SavedTab {
     group: Option<u64>,
 }
 
+/// The web page of a tab. There is none while the home page is shown, and while a tab of the last time
+/// still sleeps: with no page at all, the web engine is not running.
+#[derive(Default)]
+struct View(Option<WebView>);
+impl View {
+    fn get(&self) -> Option<&WebView> {
+        self.0.as_ref()
+    }
+    fn on<T: Default>(&self, f: impl FnOnce(&WebView) -> wry::Result<T>) -> wry::Result<T> {
+        self.0.as_ref().map_or(Ok(T::default()), f)
+    }
+    fn evaluate_script(&self, js: &str) -> wry::Result<()> {
+        self.on(|w| w.evaluate_script(js))
+    }
+    fn load_url(&self, u: &str) -> wry::Result<()> {
+        self.on(|w| w.load_url(u))
+    }
+    fn focus(&self) -> wry::Result<()> {
+        self.on(|w| w.focus())
+    }
+    fn set_visible(&self, on: bool) -> wry::Result<()> {
+        self.on(|w| w.set_visible(on))
+    }
+    fn set_bounds(&self, r: Rect) -> wry::Result<()> {
+        self.on(|w| w.set_bounds(r))
+    }
+    fn zoom(&self, z: f64) -> wry::Result<()> {
+        self.on(|w| w.zoom(z))
+    }
+    fn url(&self) -> wry::Result<String> {
+        self.on(|w| w.url())
+    }
+    fn open_devtools(&self) {
+        if let Some(w) = &self.0 {
+            w.open_devtools()
+        }
+    }
+}
+
+/// What a tab without a website shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Home {
+    /// a website
+    No,
+    /// the home page that Interust draws itself (native.rs)
+    Own,
+    /// the home page as a web page, for moving wallpapers and while it is being changed (start.html)
+    Web,
+}
+
 struct Tab {
     id: u64,
-    webview: WebView,
+    webview: View,
+    home: Home,
+    /// the website began on our own home page, so Back leads there
+    from_home: bool,
+    /// Back led from a website to the home page: when, and where Forward leads. The page itself
+    /// waits only `WAIT`.
+    left: Option<Instant>,
+    fwd: String,
+    /// nothing of the new page can be seen yet; what was there before stays until then
+    pending: Option<Instant>,
     title: String,
     url: String,
     incognito: bool,
@@ -983,7 +1111,19 @@ struct Group {
 
 struct Browser {
     window: Window,
-    ui: WebView,
+    /// the last page that was closed. It keeps the web engine, and with it the sign-ins of this
+    /// session, for a moment
+    helper: Option<WebView>,
+    helper_at: Instant,
+    /// the cookies of the engine that rests or has ended (None: not here yet), and whether the next one needs them
+    kept: Rc<RefCell<Option<Vec<wvext::Kept>>>>,
+    kept_due: bool,
+    /// the engine has just ended: tidy up
+    tidy: Option<Instant>,
+    /// the wallpaper that our home page has in memory
+    wall_there: Option<(u64, bool)>,
+    /// a website has been open since the engine began, so there may be sign-ins to keep
+    visited: bool,
     proxy: EventLoopProxy<UserEvent>,
     cfg: Arc<Mutex<String>>,
     seed: u32,
@@ -996,7 +1136,6 @@ struct Browser {
     next_id: u64,
     next_group: u64,
     panel: Option<String>,
-    ui_ready: bool,
     ui_hidden: bool,
     minimized: bool,
     /// only the icon next to the clock is left
@@ -1048,10 +1187,12 @@ struct Browser {
     wall_word: String,
     /// the wallpaper has to be sent to the page, it cannot fetch it
     wall_sent: bool,
-    /// open the next home page ready for choosing
-    wall_edit: bool,
+    /// the film being made: its number, the process, for which quality, and what a new wallpaper is (video/mp4 ...)
+    making: Option<(u64, std::process::Child, String, Option<String>)>,
     /// the piece of a new wallpaper that comes next
     wall_next: u64,
+    /// the same for the film that a home page (its number) is making
+    film_next: (u64, u64),
     update: Option<update::State>,
     update_busy: bool,
     /// when to look for a new version next
@@ -1081,12 +1222,13 @@ struct Browser {
     tr_active: usize,
     /// id -> enabled, for extensions WebView2 currently has loaded
     crx_loaded: HashMap<String, bool>,
+    /// what was just switched, until the web engine says the same
+    crx_want: HashMap<String, (bool, Instant)>,
 }
 
 impl Browser {
     fn new(
         window: Window,
-        ui: WebView,
         proxy: EventLoopProxy<UserEvent>,
         settings: Settings,
         startup_args: String,
@@ -1095,7 +1237,13 @@ impl Browser {
     ) -> Browser {
         let mut b = Browser {
             window,
-            ui,
+            helper: None,
+            helper_at: Instant::now(),
+            kept: Rc::default(),
+            kept_due: false,
+            tidy: None,
+            wall_there: None,
+            visited: false,
             proxy,
             cfg,
             seed,
@@ -1108,7 +1256,6 @@ impl Browser {
             next_id: 0,
             next_group: 0,
             panel: None,
-            ui_ready: false,
             ui_hidden: false,
             minimized: false,
             in_tray: false,
@@ -1150,8 +1297,9 @@ impl Browser {
             wall_id: 1,
             wall_word: bridge::secret(),
             wall_sent: false,
-            wall_edit: false,
+            making: None,
             wall_next: u64::MAX,
+            film_next: (0, u64::MAX),
             last_popup: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
@@ -1175,34 +1323,37 @@ impl Browser {
             menu: false,
             tr_active: 0,
             crx_loaded: HashMap::new(),
+            crx_want: HashMap::new(),
         };
         wvext::set_download_dirs(b.dirs());
         b.load_dls();
+        b.apply_layout();
+        b.push_state();
         b.open_session();
         if !b.settings.setup_done {
             b.panel = Some("setup".into());
+            b.apply_layout();
             b.show_active();
+            b.push_state();
+            b.focus_page();
         }
+        b.push_sites();
+        b.push_update();
+        b.measure();
+        b.push_mem();
         b.home_logos();
         if b.settings.clear_pending {
             b.settings.clear_pending = false;
             save_json("settings.json", &b.settings);
-            if let Some(t) = b.tabs.first() {
-                let _ = t.webview.clear_all_browsing_data();
+            b.need_engine();
+            if let Some(w) = b.engine_view() {
+                let _ = w.clear_all_browsing_data();
             }
         }
         b
     }
 
     // ---------------------------------------------------------- layout
-
-    fn full_rect(&self) -> Rect {
-        let s = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
-        Rect {
-            position: LogicalPosition::new(0.0, 0.0).into(),
-            size: LogicalSize::new(s.width, s.height).into(),
-        }
-    }
 
     fn content_bounds(&self) -> Rect {
         let s = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
@@ -1224,16 +1375,71 @@ impl Browser {
     }
 
     fn apply_layout(&self) {
-        let _ = self.ui.set_bounds(self.full_rect());
         for t in &self.tabs {
             let _ = t.webview.set_bounds(self.content_bounds());
         }
+        self.show_screen();
+        native::layout(self.look());
     }
 
-    fn show_active(&self) {
+    /// How the window is filled just now, for the parts that Interust draws itself.
+    fn look(&self) -> native::Look {
+        let z = self.window.inner_size();
+        let setup = self.panel.as_deref() == Some("setup");
+        native::Look {
+            w: z.width as i32,
+            h: z.height as i32,
+            scale: self.window.scale_factor() as f32,
+            full: self.fullscreen || self.kiosk,
+            note: self.fullscreen && self.fs_note,
+            mini: self.ui_hidden,
+            menu: self.menu,
+            setup,
+            shelf: self.shelf_open,
+            home: self.home_seen(),
+        }
+    }
+
+    /// Is our own home page on the screen? Also while the first page of a tab is on its way.
+    fn home_seen(&self) -> bool {
+        self.panel.is_none() && self.tabs.get(self.active).is_none_or(|t| t.home == Home::Own || (t.pending.is_some() && (t.from_home || t.home == Home::Web)))
+    }
+    fn show_screen(&self) {
+        let l = self.look();
+        let (t, b) = (native::top(&l), native::bottom(&l));
+        let name = self.panel.as_deref().filter(|_| !self.in_tray);
+        screens::show(name, (0, t, l.w, l.h - t - b), l.scale);
+    }
+
+    fn show_active(&mut self) {
         for (i, t) in self.tabs.iter().enumerate() {
-            let _ = t.webview.set_visible(i == self.active && self.panel.is_none() && !self.in_tray);
-            wvext::set_low(&t.webview, i != self.active || self.minimized);
+            let _ = t.webview.set_visible(i == self.active && self.panel.is_none() && !self.in_tray && t.home != Home::Own && t.pending.is_none());
+            if let Some(w) = t.webview.get() {
+                wvext::set_low(w, i != self.active || self.minimized);
+            }
+        }
+        // the picture is in memory only while it can be seen
+        let want = (self.home_seen() && self.settings.wallpaper && !self.in_tray).then_some((self.wall_id, self.film_ready() && self.settings.wall_play && !system::battery_saver()));
+        if want != self.wall_there {
+            self.wall_there = want;
+            let dim = self.settings.wall_dim;
+            if !want.is_some_and(|w| w.1) || !native::film(&film_file(), dim, self.focused && !self.minimized) {
+                native::wallpaper(want.map(|_| data_dir().join("wallpaper.txt")).as_deref(), dim);
+            }
+        }
+        native::film_play(self.focused && !self.minimized);
+        self.show_screen();
+        native::layout(self.look());
+    }
+
+    /// The keyboard to what is on the screen.
+    fn focus_page(&self) {
+        if self.panel.is_some() {
+            screens::focus();
+        } else if self.home_seen() {
+            native::focus_home();
+        } else if let Some(t) = self.tabs.get(self.active) {
+            let _ = t.webview.focus();
         }
     }
 
@@ -1242,7 +1448,6 @@ impl Browser {
         let m = self.window.is_minimized() || self.in_tray;
         if m != self.minimized {
             self.minimized = m;
-            wvext::set_low(&self.ui, m);
             self.show_active();
         }
     }
@@ -1310,7 +1515,8 @@ impl Browser {
             Some(Failed(why)) => json!({"s": "failed", "n": why}),
         };
         let me = json!({"can": update::possible(), "now": update::NOW, "news": update::news()});
-        let _ = self.ui.evaluate_script(&format!("rb.update({v},{me})"));
+        native::call("update", &v);
+        screens::call("update", &json!({"u": v, "me": me}));
     }
 
     fn hwnd(&self) -> isize {
@@ -1332,7 +1538,7 @@ impl Browser {
         self.save_data();
         self.in_tray = true;
         self.window.set_visible(false);
-        let _ = self.ui.set_visible(false);
+        self.show_active();
         self.run_gc();
         self.check_minimized();
         if !self.settings.tray_told {
@@ -1347,7 +1553,6 @@ impl Browser {
         if self.in_tray {
             self.in_tray = false;
             tray::icon(self.hwnd(), false, false);
-            let _ = self.ui.set_visible(true);
             self.window.set_visible(true);
         }
         if self.window.is_minimized() {
@@ -1414,15 +1619,13 @@ impl Browser {
         let Some((at, t)) = self.restore.pop_front() else { return };
         self.next_id += 1;
         let id = self.next_id;
-        if let Ok(wv) = self.make_webview(id, Some("about:blank"), false, true) {
-            wvext::set_low(&wv, true);
-            let at = at.min(self.tabs.len());
-            let group = t.group.filter(|g| self.groups.iter().any(|x| x.id == *g));
-            let tab = self.tab_of(id, wv, t.url, false, group);
-            self.tabs.insert(at, Tab { title: t.title, discarded: true, ..tab });
-            if at <= self.active {
-                self.active += 1;
-            }
+        let at = at.min(self.tabs.len());
+        let group = t.group.filter(|g| self.groups.iter().any(|x| x.id == *g));
+        let sleeps = !t.url.is_empty();
+        let tab = self.tab_of(id, None, t.url, false, group);
+        self.tabs.insert(at, Tab { title: t.title, discarded: sleeps, ..tab });
+        if at <= self.active {
+            self.active += 1;
         }
         if self.restore.is_empty() {
             self.cleanup_groups();
@@ -1432,10 +1635,15 @@ impl Browser {
         self.push_state();
     }
 
-    fn tab_of(&self, id: u64, webview: WebView, url: String, incognito: bool, group: Option<u64>) -> Tab {
+    fn tab_of(&self, id: u64, webview: Option<WebView>, url: String, incognito: bool, group: Option<u64>) -> Tab {
         Tab {
             id,
-            webview,
+            home: if !url.is_empty() { Home::No } else if webview.is_some() { Home::Web } else { Home::Own },
+            webview: View(webview),
+            from_home: false,
+            left: None,
+            fwd: String::new(),
+            pending: None,
             title: String::new(),
             url,
             incognito,
@@ -1469,7 +1677,7 @@ impl Browser {
             .replace("__HOME__", &self.home_json())
     }
 
-    fn make_webview(&self, id: u64, url: Option<&str>, incognito: bool, behind: bool) -> wry::Result<WebView> {
+    fn make_webview(&self, id: u64, url: Option<&str>, incognito: bool, behind: bool, later: bool) -> wry::Result<WebView> {
         let (p_ipc, p_nav, p_title, p_win, p_dl, p_menu, p_load) = (
             self.proxy.clone(),
             self.proxy.clone(),
@@ -1519,6 +1727,7 @@ impl Browser {
             b = b.with_incognito(true);
         }
         let b = match url {
+            Some(_) if later => b,
             Some(u) => b.with_url(u),
             None => {
                 let (dir, word) = (data_dir(), self.wall_word.clone());
@@ -1529,6 +1738,7 @@ impl Browser {
             }
         };
         let wv = b.build_as_child(&self.window)?;
+        watch_engine(&wv);
         let home = self.home_word.clone();
         wvext::on_message(&wv, move |source, m| {
             use bridge::Msg;
@@ -1585,7 +1795,10 @@ impl Browser {
         if let Some(u) = url.as_deref().filter(|_| !popups::is_fresh(id)) {
             popups::wanted(id, u);
         }
-        if let Ok(wv) = self.make_webview(id, url.as_deref(), incognito, behind) {
+        // our own home page needs no web engine
+        let page = if url.is_some() || self.web_home() { self.make_page(id, url.as_deref(), incognito, behind).map(Some) } else { Ok(None) };
+        if let Ok(wv) = page {
+            let new_page = wv.is_some();
             if !behind && self.active < self.tabs.len() {
                 self.tabs[self.active].last_active = Instant::now();
             }
@@ -1599,15 +1812,253 @@ impl Browser {
                 return;
             }
             self.active = self.tabs.len() - 1;
+            native::clear_search();
             self.show_active();
-            let _ = self.tabs[self.active].webview.focus();
+            self.focus_page();
             self.push_state();
+            if new_page {
+                self.engine_began();
+            }
+        } else {
+            self.no_engine();
+        }
+    }
+
+    /// Does the home page have to be a web page? Only for a moving wallpaper that could not be made into a film.
+    fn web_home(&self) -> bool {
+        let s = &self.settings;
+        s.wallpaper && s.wall_play && !s.wall_move.is_empty() && s.wall_made.starts_with(['x', 'z']) && s.wall_made[1..] == self.wall_key() && !system::battery_saver()
+    }
+
+    /// Is the moving wallpaper there in the form that Interust plays itself (film.rs)? While one of another
+    /// quality is being made, the one from before goes on.
+    fn film_ready(&self) -> bool {
+        let s = &self.settings;
+        s.wallpaper && !s.wall_move.is_empty() && !s.wall_made.starts_with(['x', 'z']) && film::check(&film_file()).is_some()
+    }
+
+    fn no_engine(&self) {
+        message_box("The page could not be opened", "The web engine of Windows (WebView2) did not start. Restarting the computer usually helps.");
+    }
+
+    /// Opens a website in a tab that shows the home page or sleeps without a page.
+    fn open_page(&mut self, i: usize, url: &str) {
+        let (old, incog, from_home) = (self.tabs[i].id, self.tabs[i].incognito, self.tabs[i].home != Home::No);
+        (self.tabs[i].left, self.tabs[i].fwd) = (None, String::new());
+        self.drop_page(i);
+        // under a new number, so that nothing which the page before still has to say counts for this one
+        self.next_id += 1;
+        let id = self.next_id;
+        self.tabs[i].id = id;
+        popups::closed(old);
+        popups::wanted(id, url);
+        match self.make_page(id, Some(url), incog, true) {
+            Ok(wv) => {
+                // (making it lets other things happen meanwhile)
+                let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+                if self.tabs[i].muted {
+                    wvext::set_muted(&wv, true);
+                }
+                let (ver, ext) = (self.cfg_ver, self.ext_ver);
+                let t = &mut self.tabs[i];
+                t.webview = View(Some(wv));
+                (t.home, t.from_home, t.pending) = (Home::No, from_home, Some(Instant::now()));
+                (t.baked_ver, t.baked_ext_ver) = (ver, ext);
+                self.engine_began();
+            }
+            Err(_) => {
+                self.to_home(i);
+                self.no_engine();
+            }
+        }
+    }
+
+    /// The engine may just be ending when the first page after a while is wanted; then it is asked again.
+    fn make_page(&mut self, id: u64, url: Option<&str>, incog: bool, behind: bool) -> wry::Result<WebView> {
+        self.visited |= url.is_some_and(|u| !u.starts_with("about:"));
+        self.tidy = None;
+        // a new engine gets the cookies of the one before first, so it does not open the address by itself
+        let kept = if self.kept_due && !incog && url.is_some_and(|u| !u.starts_with("about:")) {
+            self.kept_due = false;
+            self.kept.borrow_mut().take().filter(|k| !k.is_empty())
+        } else {
+            None
+        };
+        let mut r = self.make_webview(id, url, incog, behind, kept.is_some());
+        for _ in 0..4 {
+            if r.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            r = self.make_webview(id, url, incog, behind, kept.is_some());
+        }
+        if let (Ok(w), Some(k), Some(u)) = (&r, kept, url) {
+            wvext::give_cookies(w, &k);
+            let _ = w.load_url(u);
+        }
+        r
+    }
+
+    /// A page that filled the screen is not in front any more.
+    fn leave_full(&mut self) {
+        if self.fullscreen {
+            self.fullscreen = false;
+            self.fs_note = false;
+            native::call("fs", &Value::Null);
+            self.sync_window_fs();
+            self.apply_layout();
+        }
+    }
+
+    /// The page of a tab ends.
+    fn drop_page(&mut self, i: usize) {
+        if i == self.active {
+            self.leave_full();
+        }
+        let v = std::mem::take(&mut self.tabs[i].webview);
+        self.tabs[i].pending = None;
+        let incog = self.tabs[i].incognito;
+        self.retire(v, incog);
+    }
+
+    /// A page is no longer needed. The last one stays for a moment (see `helper`).
+    fn retire(&mut self, v: View, incog: bool) {
+        let Some(w) = v.0 else { return };
+        if !incog && self.visited && !self.exit && self.tabs.iter().all(|t| t.webview.0.is_none()) {
+            let _ = w.set_visible(false);
+            let _ = w.load_url("about:blank");
+            wvext::set_low(&w, true);
+            // sign-ins that end with the engine are remembered (in memory only) for the next one
+            *self.kept.borrow_mut() = None;
+            let kept = self.kept.clone();
+            wvext::session_cookies(&w, move |c| *kept.borrow_mut() = Some(c));
+            self.helper = Some(w);
+            self.helper_at = Instant::now();
+            self.tick_in(WAIT);
+        } else {
+            wvext::close(&w);
+            self.engine_over();
+        }
+    }
+
+    /// Lets go of what is only kept for a while. With the last page the web engine ends.
+    fn rest(&mut self) {
+        let loading = self.downloads.iter().any(|d| !d.engine && (d.state == "downloading" || d.state == "paused"));
+        // websites left with Back: the page waits a moment for Forward, then only its address does
+        let left: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.tabs[i].left.is_some_and(|l| l.elapsed() >= WAIT)).collect();
+        for i in left.into_iter().filter(|_| !loading) {
+            self.tabs[i].left = None;
+            if self.tabs[i].home == Home::Own {
+                self.drop_page(i);
+            }
+        }
+        let others = self.tabs.iter().any(|t| t.webview.0.is_some());
+        let kept = self.kept.borrow().is_some() || self.helper_at.elapsed() > Duration::from_secs(20);
+        if self.helper.is_some() && !loading && (others || (kept && self.helper_at.elapsed() >= WAIT)) {
+            if let Some(w) = self.helper.take() {
+                wvext::close(&w);
+                self.visited = others;
+                self.kept_due |= !others;
+                self.engine_over();
+            }
+        }
+        // a page that shows nothing for long is shown as it is
+        let late: Vec<u64> = self.tabs.iter().filter(|t| t.pending.is_some_and(|p| p.elapsed() > Duration::from_secs(8))).map(|t| t.id).collect();
+        for id in late {
+            self.page_seen(id);
+        }
+    }
+
+    /// Any page, for what the whole engine is asked: extensions, cookies, cleaning.
+    fn engine_view(&self) -> Option<&WebView> {
+        self.tabs.iter().filter(|t| !t.incognito).find_map(|t| t.webview.get()).or(self.helper.as_ref())
+    }
+    fn need_engine(&mut self) {
+        if self.engine_view().is_none() {
+            self.next_id += 1;
+            self.helper = self.make_page(self.next_id, Some("about:blank"), false, true).ok();
+            // (they stay due: the first website gets them too)
+            if let (true, Some(w), Some(k)) = (self.kept_due, &self.helper, self.kept.borrow().as_ref()) {
+                wvext::give_cookies(w, k);
+            }
+            self.helper_at = Instant::now();
+        }
+    }
+    /// The engine runs, maybe for the first time: are all extensions there?
+    /// A page has been closed. If it was the last one, the engine ends with it.
+    fn engine_over(&mut self) {
+        if self.helper.is_none() && self.tabs.iter().all(|t| t.webview.0.is_none()) {
+            self.tidy = Some(Instant::now());
+            self.tick_in(Duration::from_millis(1500));
+        }
+    }
+    /// One tick more, just when something is due.
+    fn tick_in(&self, d: Duration) {
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(d + Duration::from_millis(50));
+            let _ = p.send_event(UserEvent::Tick);
+        });
+    }
+
+    fn engine_began(&mut self) {
+        if !self.crx_checked {
+            self.crx_refresh();
+        }
+    }
+
+    /// The tab shows the home page again.
+    fn to_home(&mut self, i: usize) {
+        if self.web_home() {
+            let id = self.tabs[i].id;
+            self.tabs[i].url.clear();
+            self.tabs[i].title.clear();
+            return self.renew_home(id, i == self.active);
+        }
+        let t = &mut self.tabs[i];
+        t.url.clear();
+        t.title.clear();
+        (t.home, t.pending, t.discarded) = (Home::Own, None, false);
+        self.show_active();
+        if i == self.active && self.panel.is_none() {
+            self.focus_page();
+        }
+        self.push_state();
+    }
+
+    /// The home page of a tab as it should be now: ours, or a web page.
+    fn settle_home(&mut self, i: usize) {
+        match self.tabs[i].home {
+            Home::Own if self.web_home() => {
+                let id = self.tabs[i].id;
+                self.renew_home(id, i == self.active && self.panel.is_none());
+            }
+            Home::Web if !self.web_home() => {
+                self.drop_page(i);
+                self.to_home(i);
+            }
+            _ => {}
+        }
+    }
+
+    /// The new page of a tab has something to show.
+    fn page_seen(&mut self, id: u64) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id && t.pending.is_some()) else { return };
+        self.tabs[i].pending = None;
+        // whoever types into the toolbar goes on
+        let busy = native::in_url();
+        self.show_active();
+        if i == self.active && self.panel.is_none() && !busy {
+            self.focus_page();
         }
     }
 
     fn activate(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
+        }
+        if self.active != idx {
+            self.leave_full();
         }
         if self.active < self.tabs.len() && self.active != idx {
             self.tabs[self.active].last_active = Instant::now();
@@ -1618,13 +2069,24 @@ impl Browser {
             let u = self.tabs[idx].url.clone();
             if !u.is_empty() {
                 popups::wanted(self.tabs[idx].id, &u);
-                let _ = self.tabs[idx].webview.load_url(&u);
+                if self.tabs[idx].webview.0.is_some() {
+                    let _ = self.tabs[idx].webview.load_url(&u);
+                } else {
+                    self.open_page(idx, &u);
+                }
             }
+        }
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.settle_home(idx);
+        if self.tabs[idx].home == Home::Own {
+            native::clear_search();
         }
         self.tabs[idx].last_active = Instant::now();
         self.show_active();
         if self.panel.is_none() {
-            let _ = self.tabs[idx].webview.focus();
+            self.focus_page();
         }
     }
 
@@ -1647,7 +2109,12 @@ impl Browser {
                 self.closed.remove(0);
             }
         }
-        self.tabs.remove(i);
+        if i == self.active {
+            self.leave_full();
+        }
+        let gone = self.tabs.remove(i);
+        let incog = gone.incognito;
+        self.retire(gone.webview, incog);
         popups::closed(id);
         if !self.tabs.iter().any(|t| t.incognito) {
             // leave no trace of finished incognito downloads
@@ -1693,9 +2160,41 @@ impl Browser {
         self.push_state();
     }
 
-    fn go_active(&self, to: &str) {
-        if let Some(t) = self.tabs.get(self.active) {
-            wvext::go(&t.webview, to);
+    fn go_active(&mut self, to: &str) {
+        let i = self.active;
+        let Some(t) = self.tabs.get(i) else { return };
+        let Some(w) = t.webview.get() else {
+            // the website that Back led away from has been closed meanwhile
+            if to == "forward" && t.home == Home::Own && !t.fwd.is_empty() {
+                let u = t.fwd.clone();
+                self.navigate(&u);
+            }
+            return;
+        };
+        match (to, t.home) {
+            // before the first website there was the home page
+            ("back", Home::No) if t.from_home && !wvext::can_back(w) => {
+                let u = w.url().unwrap_or_default();
+                wvext::set_muted(w, true); // (it is not seen any more)
+                self.to_home(i);
+                if let Some(t) = self.tabs.get_mut(i).filter(|t| t.home == Home::Own) {
+                    t.left = Some(Instant::now());
+                    t.fwd = if bridge::may_open(&u) { u } else { String::new() };
+                }
+                self.tick_in(WAIT);
+            }
+            // forward again: the page is still there
+            ("forward", Home::Own) => {
+                let (u, title) = (w.url().unwrap_or_default(), wvext::title(w));
+                wvext::set_muted(w, t.muted);
+                let t = &mut self.tabs[i];
+                (t.home, t.url, t.title) = (Home::No, bridge::shown(&u), title);
+                (t.left, t.fwd) = (None, String::new());
+                self.show_active();
+                self.focus_page();
+            }
+            (_, Home::Own) => {}
+            _ => wvext::go(w, to),
         }
     }
 
@@ -1712,8 +2211,15 @@ impl Browser {
         self.tabs[self.active].discarded = false;
         self.tabs[self.active].url = bridge::shown(url); // where the user is going, not a page
         popups::wanted(self.tabs[self.active].id, url);
-        let _ = self.tabs[self.active].webview.load_url(url);
-        let _ = self.tabs[self.active].webview.focus();
+        let i = self.active;
+        if self.tabs[i].home == Home::Own || self.tabs[i].webview.0.is_none() {
+            self.open_page(i, url);
+            self.show_active();
+            native::clear_search();
+        } else {
+            let _ = self.tabs[i].webview.load_url(url);
+        }
+        self.focus_page();
     }
 
     // ---------------------------------------------------------- panels
@@ -1721,12 +2227,14 @@ impl Browser {
     fn close_panel(&mut self) {
         if self.panel.is_some() {
             self.panel = None;
+            self.apply_layout();
             self.show_active();
+            self.focus_page();
         }
     }
 
     fn toggle_panel(&mut self, name: &str) {
-        if !["settings", "history", "bookmarks", "downloads", "extensions", "links", "stats", "setup", "memory"].contains(&name) {
+        if !screens::knows(name) {
             return;
         }
         if self.panel.as_deref() == Some(name) {
@@ -1742,7 +2250,9 @@ impl Browser {
                 self.apply_layout();
             }
         }
+        self.apply_layout(); // (the first setup has no toolbar)
         self.show_active();
+        self.focus_page();
         self.push_lists();
         self.push_state();
         if self.panel.as_deref() == Some("memory") {
@@ -1751,6 +2261,10 @@ impl Browser {
             self.push_parts();
         }
         if self.panel.as_deref() == Some("extensions") {
+            // which ones are on is known from the last time; only the very first time the engine is asked
+            if !self.settings.crx_seen && !crx_installed().is_empty() {
+                self.need_engine();
+            }
             self.crx_refresh();
         }
     }
@@ -1783,21 +2297,6 @@ impl Browser {
                 save_json("settings.json", &self.settings);
                 self.close_panel();
                 self.push_state();
-            }
-            "ready" => {
-                self.ui_ready = true;
-                self.push_state();
-                self.measure();
-                self.push_mem();
-                let types: serde_json::Map<String, Value> =
-                    sorting::TYPES.iter().map(|(k, l)| (k.to_string(), json!(l.split(' ').collect::<Vec<_>>()))).collect();
-                let _ = self.ui.evaluate_script(&format!("rb.types={}", Value::Object(types)));
-                self.push_dl();
-                self.push_update();
-                self.crx_refresh();
-                if self.panel.is_some() {
-                    let _ = self.ui.focus();
-                }
             }
             "nav" => {
                 let q = s("q");
@@ -2009,7 +2508,9 @@ impl Browser {
             "tab_mute" => {
                 if let Some(t) = self.tabs.iter_mut().find(|t| Some(t.id) == v["id"].as_u64()) {
                     t.muted = !t.muted;
-                    wvext::set_muted(&t.webview, t.muted);
+                    if let Some(w) = t.webview.get() {
+                        wvext::set_muted(w, t.muted);
+                    }
                 }
                 self.push_state();
             }
@@ -2021,7 +2522,7 @@ impl Browser {
             }
             "group_ask" => {
                 // asks for a name in the toolbar view, which answers with group_new or group_rename
-                let _ = self.ui.evaluate_script(&format!("rb.askGroup({},{})", v["tab"], v["g"]));
+                native::call("ask", &v);
             }
             "group_rename" => {
                 let n: String = s("name").trim().chars().take(24).collect();
@@ -2040,14 +2541,16 @@ impl Browser {
             }
             "shield_site" => self.toggle_site_shield(),
             "clear_data" => {
-                if let Some(t) = self.tabs.iter().find(|t| !t.incognito) {
-                    let _ = t.webview.clear_all_browsing_data();
+                (*self.kept.borrow_mut(), self.kept_due) = (None, false);
+                self.need_engine();
+                if let Some(w) = self.engine_view() {
+                    let _ = w.clear_all_browsing_data();
                 }
             }
             "cleanup_now" => {
                 self.run_gc();
                 self.discard_idle(usize::MAX, 600);
-                self.ui.evaluate_script("try{window.gc&&window.gc()}catch(e){}").ok();
+                give_back();
             }
             "profile" => {
                 let name = s("name");
@@ -2190,27 +2693,53 @@ impl Browser {
             "restart" => self.restart(),
             "update_check" => self.check_update(),
             "wallpaper" => self.set_wallpaper(None, "", "", 0),
-            // on the home page and not here: what it takes to unpack a picture goes with that page, while
-            // the toolbar's page stays as long as Interust runs
-            "wall_choose" => {
-                self.close_panel();
-                match self.tabs.iter().position(|t| t.url.is_empty() && !t.incognito) {
-                    Some(i) => {
-                        self.activate(i);
-                        let _ = self.tabs[i].webview.evaluate_script("window.__rbEdit&&window.__rbEdit()");
+            "wall_choose" => self.choose_wallpaper(),
+            "home_set" => {
+                if let Some(site) = homepage::parse(&json!([v["site"]]).to_string()).and_then(|mut l| l.pop()) {
+                    match v["i"].as_u64().map(|i| i as usize) {
+                        Some(i) if i < self.home.len() => self.home[i] = site,
+                        None if self.home.len() < homepage::MAX_SITES => self.home.push(site),
+                        _ => return,
                     }
-                    None => {
-                        self.wall_edit = true; // as soon as the page is there
-                        self.new_tab(None, false, None);
-                    }
+                    self.home_changed();
                 }
-                self.push_state();
+            }
+            "home_move" => {
+                let (from, to) = (v["from"].as_u64().unwrap_or(u64::MAX) as usize, v["to"].as_u64().unwrap_or(u64::MAX) as usize);
+                if from.max(to) < self.home.len() {
+                    let x = self.home.remove(from);
+                    self.home.insert(to, x);
+                    self.home_changed();
+                }
+            }
+            "home_del" => {
+                if let Some(i) = v["i"].as_u64().map(|i| i as usize).filter(|i| *i < self.home.len()) {
+                    self.home.remove(i);
+                    self.home_changed();
+                }
+            }
+            "open_behind" => {
+                let url = s("url");
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    let incog = self.tabs.get(self.active).is_some_and(|t| t.incognito);
+                    self.open_tab(Some(url), incog, None, true);
+                }
+            }
+            "copy" => native::copy(&s("text")),
+            // the window came to the front, and nothing in it has the keyboard
+            "refocus" if native::nobody() => {
+                if !native::focus_again() {
+                    self.focus_page();
+                }
             }
             "hide" => {
                 self.ui_hidden = !self.ui_hidden;
-                self.panel = None;
+                let was = self.panel.take().is_some();
                 self.show_active();
                 self.apply_layout();
+                if was {
+                    self.focus_page();
+                }
                 self.push_state();
             }
             "key" => {
@@ -2243,9 +2772,8 @@ impl Browser {
                     self.ui_hidden = false;
                     self.apply_layout();
                 }
-                let _ = self.ui.focus();
-                let _ = self.ui.evaluate_script("rb.focusUrl()");
                 self.push_state();
+                native::focus_url();
             }
             "history" | "downloads" | "bookmarks" | "settings" | "extensions" => self.toggle_panel(cmd),
             "bookmark" => self.toggle_bookmark(),
@@ -2370,8 +2898,13 @@ impl Browser {
         json!(self.home).to_string().replace('<', "\\u003c")
     }
 
+    fn push_sites(&self) {
+        native::call("sites", &json!(self.home));
+    }
+
     fn home_changed(&mut self) {
         save_json("home.json", &self.home);
+        self.push_sites();
         let js = format!("window.__rbHome&&window.__rbHome({})", self.home_json());
         for t in self.tabs.iter().filter(|t| t.url.is_empty() && !t.discarded) {
             let _ = t.webview.evaluate_script(&js);
@@ -2396,9 +2929,25 @@ impl Browser {
         if !self.tabs.iter().any(|t| t.id == id && t.url.is_empty()) {
             return;
         }
+        if raw == "done" {
+            // changed as wished: back to our own home page
+            if let Some(i) = self.tabs.iter().position(|t| t.id == id && t.home == Home::Web).filter(|_| !self.web_home()) {
+                self.drop_page(i);
+                self.to_home(i);
+            }
+            return;
+        }
         if raw == "wall!" {
             self.wall_sent = true; // the short way does not work on this computer
             return self.show_wallpaper(Some(id), false);
+        }
+        if raw == "wallbad" {
+            // neither Windows nor the web engine can play it
+            if self.settings.wall_made.starts_with('z') {
+                self.set_wallpaper(None, "", "", 0);
+                message_box("Wallpaper", BAD_FILM);
+            }
+            return;
         }
         if raw == "wall?" {
             // read from the disk each time, so that the picture takes no memory in between
@@ -2410,10 +2959,18 @@ impl Browser {
         if let Some((kind, (size, img))) = raw.strip_prefix("wallm=").and_then(|x| x.split_once('|')).and_then(|(k, x)| Some((k, x.split_once('|')?))) {
             return self.set_wallpaper(Some(id), img, kind, size.parse().unwrap_or(0));
         }
-        if let Some(x) = raw.strip_prefix("walls=") {
-            if let [wall, key, size, focus] = x.split('|').collect::<Vec<_>>()[..] {
+        if let Some(x) = raw.strip_prefix("filmd=") {
+            if let [wall, key, n, ms] = x.split('|').collect::<Vec<_>>()[..] {
                 if wall == self.wall_id.to_string() && key == self.wall_key() {
-                    self.small_wallpaper(id, key, size.parse().unwrap_or(0), focus == "1");
+                    self.film_made(id, key, n.parse().unwrap_or(0), ms.parse().unwrap_or(0));
+                }
+            }
+            return;
+        }
+        if let Some((n, x)) = raw.strip_prefix("film").and_then(|x| x.split_once(':')) {
+            if let Some((ms, b)) = x.split_once(':') {
+                if let (Ok(n), Ok(ms)) = (n.parse(), ms.parse()) {
+                    self.film_piece(id, n, ms, b);
                 }
             }
             return;
@@ -2465,19 +3022,38 @@ impl Browser {
             return;
         }
         self.wall_next = u64::MAX;
+        self.film_next = (0, u64::MAX);
+        let _ = fs::remove_file(film_part());
         self.wall_id += 1;
         self.settings.wallpaper = !img.is_empty();
         self.settings.wall_move = kind.into();
         self.settings.wall_made.clear();
-        let _ = fs::remove_file(data_dir().join("wallpaper.small"));
+        self.stop_making();
+        native::wallpaper(None, 0);
+        self.wall_there = None;
+        let _ = fs::remove_file(film_file());
         save_json("settings.json", &self.settings);
         // The engine keeps much of what a page once needed for unpacking pictures and videos. So every
-        // home page that is open starts anew, in a process of its own, and the old ones end.
-        let ids: Vec<u64> = self.tabs.iter().filter(|t| t.url.is_empty() && !t.discarded).map(|t| t.id).collect();
-        for id in ids {
-            self.renew_home(id, from.is_some());
-        }
+        // home page that is a web page starts anew, in a process of its own, and the old ones end.
+        self.homes_anew(from.is_some());
         self.push_state();
+    }
+
+    fn homes_anew(&mut self, focus: bool) {
+        let web = self.web_home();
+        let ids: Vec<u64> = self.tabs.iter().filter(|t| t.home == Home::Web && !t.discarded).map(|t| t.id).collect();
+        for id in ids {
+            if web {
+                self.renew_home(id, focus);
+            } else if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                self.drop_page(i);
+                self.to_home(i);
+            }
+        }
+        if self.active < self.tabs.len() {
+            self.settle_home(self.active);
+        }
+        self.show_active();
     }
 
     /// The quality that the user wants the moving wallpaper to have.
@@ -2485,50 +3061,237 @@ impl Browser {
         format!("{}-{}", self.settings.wall_q, self.settings.wall_fps)
     }
 
-    /// The home page has made the lighter film (its pieces have come in), or says that there is no need (size 0).
-    fn small_wallpaper(&mut self, tab: u64, key: &str, size: u64, focus: bool) {
-        self.wall_next = u64::MAX;
-        let made = size > 0 && take_film(&data_dir().join("wallpaper.part"), &data_dir().join("wallpaper.small"), "video/webm", size);
-        self.settings.wall_made = if made { key.into() } else { format!("!{key}") };
+    /// The next picture of the film that a home page makes (see film.rs), and its time.
+    fn film_piece(&mut self, tab: u64, n: u64, ms: u32, b64: &str) {
+        if n == 0 {
+            let _ = fs::remove_file(film_part());
+            self.film_next = (tab, 0);
+        }
+        if self.film_next.0 != tab {
+            // another home page has begun one meanwhile: this one begins anew
+            return self.show_wallpaper(Some(tab), false);
+        }
+        let room = fs::metadata(film_part()).map_or(0, |m| m.len()) < film::ALL_MAX;
+        let b = webstore::unbase64(b64).filter(|b| n == self.film_next.1 && room && b.starts_with(&[0xFF, 0xD8]));
+        let ok = b.is_some_and(|b| {
+            let f = fs::OpenOptions::new().create(true).append(true).open(film_part());
+            f.and_then(|mut f| f.write_all(&film::head(ms, b.len() as u32)).and_then(|_| f.write_all(&b))).is_ok()
+        });
+        self.film_next.1 = if ok { n + 1 } else { u64::MAX };
+    }
+
+    /// The film is complete, or could not be made (`n`: 0). `ms`: how long it is.
+    fn film_made(&mut self, tab: u64, key: &str, n: u64, ms: u32) {
+        if n > 0 && self.film_next.0 != tab {
+            return self.show_wallpaper(Some(tab), false);
+        }
+        let whole = n > 0 && ms > 0 && self.film_next.1 == n;
+        self.film_next = (0, u64::MAX);
+        let made = whole
+            && fs::OpenOptions::new().append(true).open(film_part()).and_then(|mut f| f.write_all(&film::tail(n as u32, ms))).is_ok()
+            && film::check(&film_part()).is_some()
+            && {
+                native::wallpaper(None, 0); // (the old one may still be playing)
+                self.wall_there = None;
+                fs::rename(film_part(), film_file()).is_ok()
+            };
+        self.settings.wall_made = if made { key.into() } else { format!("z{key}") };
         save_json("settings.json", &self.settings);
+        let _ = fs::remove_file(film_part());
         if made {
             self.wall_id += 1;
-            // the page that did the work goes, and its memory with it
-            self.renew_home(tab, focus);
-            for id in self.tabs.iter().filter(|t| t.url.is_empty() && !t.discarded).map(|t| t.id).collect::<Vec<_>>() {
-                self.show_wallpaper(Some(id), false);
+            if let Some(s) = still_of(&film_file()).filter(|_| fs::metadata(data_dir().join("wallpaper.txt")).map_or(0, |m| m.len()) < 1000) {
+                let _ = fs::write(data_dir().join("wallpaper.txt"), s);
             }
+            // our own home page shows it, and the web engine can go
+            self.homes_anew(false);
         }
         self.push_state();
     }
 
-    /// Which film plays: its file, its name for the home page, its kind; and whether a lighter one is to be made.
-    fn wall_film(&self) -> (PathBuf, &'static str, String, bool) {
-        let (s, key) = (&self.settings, self.wall_key());
-        let small = data_dir().join("wallpaper.small");
-        // a GIF needs so much memory that it becomes a video in any case
-        let plain = s.wall_move == "image/webp" || (key == "0-0" && s.wall_move != "image/gif");
-        if !plain && s.wall_made == key && small.exists() {
-            return (small, "small", "video/webm".into(), false);
-        }
-        (data_dir().join("wallpaper.bin"), "move", s.wall_move.clone(), !plain && s.wall_made != format!("!{key}"))
+    /// Is the web page to try making the film? (Not of a moving WebP: a page cannot read its pictures one by one.)
+    fn film_wanted(&self) -> bool {
+        let s = &self.settings;
+        s.wall_move != "image/webp" && s.wall_made == format!("x{}", self.wall_key())
     }
 
-    /// Puts a new page in the place of an open home page.
+    /// "Change wallpaper": a picture is used at once, a video or a moving picture after its film is made.
+    fn choose_wallpaper(&mut self) {
+        let kinds: Vec<&str> = pics::KINDS.iter().chain(&["mp4", "m4v", "webm"]).copied().collect();
+        let mut d = rfd::FileDialog::new().set_title("Choose a wallpaper").add_filter("Pictures and videos", &kinds).add_filter("All files", &["*"]);
+        d = d.set_parent(&self.window);
+        let Some(file) = d.pick_file() else { return };
+        native::call("home_err", &json!(""));
+        if let Err(e) = self.take_wallpaper(&file) {
+            // where it was chosen
+            if self.home_seen() {
+                native::call("home_err", &json!(e));
+            } else {
+                message_box("Wallpaper", &e);
+            }
+        }
+    }
+
+    fn take_wallpaper(&mut self, file: &Path) -> Result<(), String> {
+        let mut head = Vec::new();
+        let size = fs::File::open(file).and_then(|f| { let n = f.metadata()?.len(); f.take(4096).read_to_end(&mut head).map(|_| n) }).map_err(|_| "The file could not be read.".to_string())?;
+        let Some(kind) = homepage::moving_kind(&head) else {
+            let m = self.window.current_monitor().map(|m| m.size()).unwrap_or(tao::dpi::PhysicalSize::new(1920, 1080));
+            let bg = paint::hex(&self.settings.theme.bg).unwrap_or((0, 0, 0));
+            let bad = if head.get(4..8) == Some(b"ftyp") { BAD_FILM } else { "That file is not a picture Interust can open." };
+            let img = pics::new_wallpaper(file, (m.width, m.height), bg).ok_or(bad)?;
+            self.set_wallpaper(None, &img, "", 0);
+            return Ok(());
+        };
+        if size > homepage::MOVE_MAX {
+            return Err("That one is too large. Choose one of at most 40 MB; a short loop of 10 to 20 seconds is best.".into());
+        }
+        self.stop_making();
+        fs::copy(file, film_source(kind)).map_err(|_| "The file could not be copied. Is there room on the disk?".to_string())?;
+        self.make_film(kind, true);
+        Ok(())
+    }
+
+    fn stop_making(&mut self) {
+        if let Some((_, mut p, _, new)) = self.making.take() {
+            let _ = p.kill();
+            let _ = p.wait();
+            let _ = fs::remove_file(film_part());
+            if let Some(k) = new {
+                let _ = fs::remove_file(film_source(&k));
+            }
+            native::call("home_note", &json!(""));
+        }
+    }
+
+    /// Starts making the film of the wallpaper there is, if it is missing or has another quality.
+    fn check_film(&mut self) {
+        let s = &self.settings;
+        if !s.wallpaper || !s.wall_play || s.wall_move.is_empty() || s.wall_made.starts_with(['x', 'z']) && s.wall_made[1..] == self.wall_key() {
+            // (a new one on its way goes on)
+            if self.making.as_ref().is_some_and(|m| m.3.is_none()) {
+                self.stop_making();
+            }
+            return;
+        }
+        let key = self.wall_key();
+        if self.making.as_ref().is_some_and(|m| m.2 == key) {
+            return;
+        }
+        // a new wallpaper on its way begins anew with the new quality
+        if let Some(kind) = self.making.as_ref().and_then(|m| m.3.clone()) {
+            if let Some((_, mut p, _, _)) = self.making.take() {
+                let _ = p.kill();
+                let _ = p.wait();
+            }
+            return self.make_film(&kind, true);
+        }
+        self.stop_making();
+        if self.settings.wall_made == key && film::check(&film_file()).is_some() {
+            return;
+        }
+        let kind = self.settings.wall_move.clone();
+        let from = film_source(&kind);
+        let _ = fs::remove_file(&from);
+        let bin = data_dir().join("wallpaper.bin");
+        // (its name has to tell Windows what it is; a second name for the same file costs nothing)
+        if fs::hard_link(&bin, &from).or_else(|_| fs::copy(&bin, &from).map(|_| ())).is_ok() {
+            self.make_film(&kind, false);
+        }
+    }
+
+    fn make_film(&mut self, kind: &str, new: bool) {
+        self.next_id += 1;
+        let (n, proxy) = (self.next_id, self.proxy.clone());
+        let or = |v: u32, best: u32| if v == 0 { best } else { v };
+        let s = &self.settings;
+        let (from, to) = (film_source(kind), film_part());
+        let j = maker::Job { file: &from, kind, q: or(s.wall_q.into(), 1080), fps: or(s.wall_fps.into(), 30), bg: s.theme.bg.clone(), to: &to };
+        let r = maker::start(j, move |w| {
+            let _ = proxy.send_event(UserEvent::Film(n, w));
+        });
+        match r {
+            Ok(p) => {
+                self.making = Some((n, p, self.wall_key(), new.then(|| kind.to_string())));
+                native::call("home_note", &json!("Getting the wallpaper ready\u{2026}"));
+            }
+            Err(_) => native::call("home_err", &json!("The wallpaper could not be made ready.")),
+        }
+    }
+
+    fn on_film(&mut self, n: u64, w: maker::Word) {
+        if self.making.as_ref().map(|m| m.0) != Some(n) {
+            return;
+        }
+        let ok = match w {
+            maker::Word::Part(p) => return native::call("home_note", &json!(format!("Getting the wallpaper ready: {p}%"))),
+            maker::Word::Over(ok) => ok,
+        };
+        let Some((_, mut p, key, new)) = self.making.take() else { return };
+        let _ = p.kill(); // (it may hang)
+        let _ = p.wait();
+        native::call("home_note", &json!(""));
+        let ok = ok && film::check(&film_part()).is_some();
+        let kind = new.clone().unwrap_or_else(|| self.settings.wall_move.clone());
+        let from = film_source(&kind);
+        native::wallpaper(None, 0); // the one that plays lets go of its file
+        self.wall_there = None;
+        if new.is_some() {
+            let still = if ok { still_of(&film_part()) } else { Some(NO_STILL.to_string()) };
+            let moved = still.is_some_and(|s| fs::write(data_dir().join("wallpaper.txt"), s).is_ok()) && fs::rename(&from, data_dir().join("wallpaper.bin")).is_ok();
+            if !moved {
+                let _ = fs::remove_file(&from);
+                let _ = fs::remove_file(film_part());
+                native::call("home_err", &json!("The wallpaper could not be saved."));
+                return self.show_active();
+            }
+            self.settings.wallpaper = true;
+            self.settings.wall_play = true;
+            self.settings.wall_move = kind;
+        } else {
+            let _ = fs::remove_file(&from);
+        }
+        let done = ok && fs::rename(film_part(), film_file()).is_ok();
+        if !done {
+            let _ = fs::remove_file(film_part());
+            let _ = fs::remove_file(film_file());
+        }
+        // what Windows cannot unpack, the web engine often can
+        self.settings.wall_made = if done { key } else { format!("x{key}") };
+        self.wall_id += 1;
+        save_json("settings.json", &self.settings);
+        self.homes_anew(false);
+        self.push_state();
+    }
+
+    /// Puts a new home page, as a web page, in the place of what the tab shows.
     fn renew_home(&mut self, id: u64, focus: bool) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         self.next_id += 1;
-        let new = self.next_id;
-        wvext::close(&self.tabs[i].webview); // first, or the new page could be put into the same process
-        if let Ok(wv) = self.make_webview(new, None, self.tabs[i].incognito, true) {
-            self.tabs[i].id = new;
-            self.tabs[i].webview = wv;
+        let (new, incog) = (self.next_id, self.tabs[i].incognito);
+        // first, or the new page could be put into the same process
+        if let Some(w) = std::mem::take(&mut self.tabs[i].webview).0 {
+            wvext::close(&w);
+        }
+        let page = self.make_page(new, None, incog, true);
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let ok = page.is_ok();
+        let t = &mut self.tabs[i];
+        t.webview = View(page.ok());
+        if ok {
+            t.id = new;
+            (t.home, t.from_home, t.pending) = (Home::Web, false, Some(Instant::now()));
+            popups::closed(id);
             self.show_active();
             if focus && i == self.active && self.panel.is_none() {
-                let _ = self.tabs[i].webview.focus();
+                self.focus_page();
             }
-            popups::closed(id);
+            self.engine_began();
+        } else {
+            (t.home, t.pending) = (Home::Own, None);
+            self.no_engine();
         }
+        self.push_state();
     }
 
     /// Only one piece is in memory at a time, and only when a home page asks for it.
@@ -2536,7 +3299,7 @@ impl Browser {
         use std::io::Seek;
         let mut b = Vec::new();
         if let Some(at) = n.checked_mul(homepage::PIECE).filter(|at| *at < homepage::MOVE_MAX) {
-            let _ = fs::File::open(self.wall_film().0).and_then(|mut f| {
+            let _ = fs::File::open(data_dir().join("wallpaper.bin")).and_then(|mut f| {
                 f.seek(std::io::SeekFrom::Start(at))?;
                 f.take(homepage::PIECE).read_to_end(&mut b)
             });
@@ -2553,6 +3316,7 @@ impl Browser {
             return;
         }
         self.focused = on;
+        native::film_play(on && !self.minimized);
         if self.settings.wall_move.is_empty() {
             return;
         }
@@ -2576,18 +3340,17 @@ impl Browser {
                 json!(format!("{at}/still?{n}"))
             };
             if s.wallpaper && s.wall_play && !s.wall_move.is_empty() && !system::battery_saver() {
-                let (file, name, kind, make) = self.wall_film();
-                let len = fs::metadata(file).map_or(0, |m| m.len());
+                let len = fs::metadata(data_dir().join("wallpaper.bin")).map_or(0, |m| m.len());
                 if len > 0 {
-                    o["move"] = json!({"id": n, "k": kind, "n": len.div_ceil(homepage::PIECE), "src": format!("{at}/{name}?{n}")});
-                    if make {
-                        o["move"]["make"] = json!({"key": self.wall_key(), "q": s.wall_q, "fps": s.wall_fps});
+                    o["move"] = json!({"id": n, "k": s.wall_move, "n": len.div_ceil(homepage::PIECE), "src": format!("{at}/move?{n}")});
+                    if self.film_wanted() {
+                        let or = |v: u32, best: u32| if v == 0 { best } else { v };
+                        o["move"]["make"] = json!({"key": self.wall_key(), "q": or(s.wall_q.into(), 1080), "fps": or(s.wall_fps.into(), 30)});
                     }
                 }
             }
         }
-        let edit = if std::mem::take(&mut self.wall_edit) { "window.__rbEdit&&window.__rbEdit();" } else { "" };
-        let js = format!("window.__rbWall&&(window.__rbWall({o}),window.__rbWallPlay({}));{edit}", self.focused);
+        let js = format!("window.__rbWall&&(window.__rbWall({o}),window.__rbWallPlay({}))", self.focused);
         for t in self.tabs.iter().filter(|t| t.url.is_empty() && !t.discarded && tab.map_or(true, |id| id == t.id)) {
             let _ = t.webview.evaluate_script(&js);
         }
@@ -2688,6 +3451,7 @@ impl Browser {
             return;
         }
         self.crx_busy = true;
+        self.push_lists();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let ver = wry::webview_version().unwrap_or_else(|_| "130.0.0.0".into());
@@ -2702,7 +3466,7 @@ impl Browser {
         let p = match res {
             Ok(p) => p,
             Err(e) => {
-                self.crx_busy = false;
+                self.crx_done();
                 message_box("Extension not installed", &e);
                 return;
             }
@@ -2726,17 +3490,27 @@ impl Browser {
         };
         if !moved {
             let _ = fs::remove_dir_all(&p.staged);
-            self.crx_busy = false;
+            self.crx_done();
             return;
         }
         let proxy = self.proxy.clone();
-        chrome_ext::add(&self.ui, &dest, move |r| {
+        self.need_engine();
+        let Some(w) = self.engine_view() else {
+            let _ = fs::remove_dir_all(&dest);
+            return self.crx_done();
+        };
+        chrome_ext::add(w, &dest, move |r| {
             let _ = proxy.send_event(UserEvent::CrxAdded(p.id, p.name, r));
         });
     }
 
-    fn on_crx_added(&mut self, id: String, name: String, r: Result<(), String>) {
+    fn crx_done(&mut self) {
         self.crx_busy = false;
+        self.push_lists();
+    }
+
+    fn on_crx_added(&mut self, id: String, name: String, r: Result<(), String>) {
+        self.crx_done();
         match r {
             Ok(()) => message_box("Extension added", &format!("\"{name}\" was added. Reload open pages to use it.")),
             Err(e) => {
@@ -2749,7 +3523,8 @@ impl Browser {
 
     fn crx_refresh(&self) {
         let proxy = self.proxy.clone();
-        chrome_ext::list(&self.ui, move |l| {
+        let Some(w) = self.engine_view() else { return };
+        chrome_ext::list(w, move |l| {
             let _ = proxy.send_event(UserEvent::CrxState(l));
         });
     }
@@ -2765,18 +3540,26 @@ impl Browser {
         if !crx_installed().contains(&id) {
             return;
         }
-        if self.crx_loaded.contains_key(&id) {
-            chrome_ext::set_enabled(&self.ui, id, on, self.crx_changed());
-        } else if on {
-            // the folder is there but the profile forgot it (e.g. its data folder was deleted)
-            let changed = self.crx_changed();
-            chrome_ext::add(&self.ui, &crx_dir().join(&id), move |r| {
-                if let Err(e) = r {
-                    message_box("Extension not loaded", &e);
-                }
-                changed();
-            });
-        }
+        self.crx_want.insert(id.clone(), (on, Instant::now()));
+        self.push_lists();
+        self.need_engine();
+        let Some(w) = self.engine_view() else { return };
+        let proxy = self.proxy.clone();
+        chrome_ext::set_enabled(w, id.clone(), on, move |known| {
+            let _ = proxy.send_event(if known || !on { UserEvent::CrxChanged } else { UserEvent::CrxMissing(id) });
+        });
+    }
+
+    /// The folder is there but the profile forgot it (its data folder was deleted, say).
+    fn crx_again(&mut self, id: String) {
+        let Some(w) = self.engine_view() else { return };
+        let changed = self.crx_changed();
+        chrome_ext::add(w, &crx_dir().join(&id), move |r| {
+            if let Err(e) = r {
+                message_box("Extension not loaded", &e);
+            }
+            changed();
+        });
     }
 
     fn crx_remove(&mut self, id: String) {
@@ -2785,7 +3568,9 @@ impl Browser {
         }
         let dir = crx_dir().join(&id);
         let changed = self.crx_changed();
-        chrome_ext::remove(&self.ui, id, move || {
+        self.need_engine();
+        let Some(w) = self.engine_view() else { return };
+        chrome_ext::remove(w, id, move || {
             let _ = fs::remove_dir_all(dir);
             changed();
         });
@@ -2904,8 +3689,8 @@ impl Browser {
                 "block_fingerprint" => s.block_fingerprint = b.unwrap_or(s.block_fingerprint),
                 "clear_cookies_on_exit" => s.clear_cookies_on_exit = b.unwrap_or(s.clear_cookies_on_exit),
                 "wall_play" => s.wall_play = b.unwrap_or(s.wall_play),
-                "wall_q" => s.wall_q = n.filter(|n| [0, 1080, 720, 480].contains(n)).unwrap_or(0) as u16,
-                "wall_fps" => s.wall_fps = n.filter(|n| [0, 60, 30, 24, 15].contains(n)).unwrap_or(0) as u8,
+                "wall_q" => s.wall_q = n.filter(|n| [0, 1440, 720, 480].contains(n)).unwrap_or(0) as u16,
+                "wall_fps" => s.wall_fps = n.filter(|n| [0, 60, 24, 15].contains(n)).unwrap_or(0) as u8,
                 "wall_dim" => s.wall_dim = n.unwrap_or(30).min(90) as u8,
                 "safe_sites" => s.safe_sites = b.unwrap_or(s.safe_sites),
                 "auto_update" => s.auto_update = b.unwrap_or(s.auto_update),
@@ -2944,7 +3729,7 @@ impl Browser {
                 }
                 "translate_to" => {
                     if let Some(x) = v.as_str() {
-                        if LANGS.contains(&x) {
+                        if settings::LANGS.iter().any(|l| l.0 == x) {
                             s.translate_to = x.to_string();
                         }
                     }
@@ -2972,9 +3757,12 @@ impl Browser {
             }
         }
         if k == "wall_dim" {
+            native::dim(self.settings.wall_dim);
             self.show_wallpaper(None, true);
         }
         if ["wall_play", "wall_q", "wall_fps"].contains(&k) {
+            self.check_film();
+            self.homes_anew(false);
             self.show_wallpaper(None, false);
         }
         if k == "theme" {
@@ -3066,7 +3854,20 @@ impl Browser {
         if u.starts_with("chrome-error:") {
             return; // the page that did not open keeps its address
         }
+        if self.tabs[i].home == Home::Own {
+            return; // a page that waits behind the home page
+        }
         let shown = bridge::shown(&u);
+        if self.tabs[i].home == Home::No && shown.is_empty() && self.tabs[i].from_home {
+            // the address led to no page (a download): the home page stays
+            self.drop_page(i);
+            return self.to_home(i);
+        }
+        if self.tabs[i].home == Home::Web && !shown.is_empty() {
+            self.tabs[i].home = Home::No;
+        } else if self.tabs[i].home == Home::No && shown.is_empty() {
+            self.tabs[i].home = Home::Web;
+        }
         if self.tabs[i].url != shown {
             self.tabs[i].url = shown;
             if i == self.active {
@@ -3081,7 +3882,7 @@ impl Browser {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         // a page may set a title of any length, as often as it likes
         let title: String = title.chars().take(300).collect();
-        if self.tabs[i].discarded || self.tabs[i].title == title {
+        if self.tabs[i].discarded || self.tabs[i].home == Home::Own || self.tabs[i].title == title {
             return;
         }
         self.tabs[i].title = title.clone();
@@ -3123,10 +3924,15 @@ impl Browser {
         if self.tabs[i].discarded {
             return;
         }
+        if self.tabs[i].webview.0.is_none() {
+            return;
+        }
         // an address that was opened but led to no page of its own (a download, no answer)
         if let Ok(u) = self.tabs[i].webview.url() {
             self.on_url(id, u);
         }
+        self.page_seen(id);
+        let Some(i) = self.tabs.iter().position(|t| t.id == id && t.home != Home::Own) else { return };
         if self.tabs[i].url.is_empty() {
             let _ = self.tabs[i]
                 .webview
@@ -3172,7 +3978,7 @@ impl Browser {
                 let _ = p.send_event(UserEvent::FsNoteOver);
             });
         }
-        let _ = self.ui.evaluate_script(&format!("rb.fs({})", if self.fs_note { json!(site) } else { Value::Null }));
+        native::call("fs", &if self.fs_note { json!(site) } else { Value::Null });
         self.sync_window_fs();
         self.apply_layout();
     }
@@ -3190,10 +3996,13 @@ impl Browser {
     /// F11: whole-window fullscreen with the toolbar hidden.
     fn toggle_kiosk(&mut self) {
         self.kiosk = !self.kiosk;
-        self.panel = None;
+        let was = self.panel.take().is_some();
         self.show_active();
         self.sync_window_fs();
         self.apply_layout();
+        if was {
+            self.focus_page();
+        }
         self.push_state();
     }
 
@@ -3296,7 +4105,7 @@ impl Browser {
         let page = self.tabs.iter().find(|t| t.id == tab).map(|t| t.url.clone()).unwrap_or_default();
         let say = json!({"to": host_of(&url), "from": popups::site(&host_of(&page)), "url": url, "popup": popup});
         self.blocked = Some((tab, page, url, popup));
-        let _ = self.ui.evaluate_script(&format!("rb.blocked({say})"));
+        native::call("blocked", &say);
     }
 
     /// The buttons of the notice: open it after all, and maybe always for this site.
@@ -3643,7 +4452,9 @@ impl Browser {
         let Some(url) = self.downloads.iter().find(|d| d.id == id).map(|d| d.url.clone()) else { return };
         self.dl_local(id, "downloading", "");
         let proxy = self.proxy.clone();
-        wvext::identity(&self.ui, &url, move |c, agent| {
+        self.need_engine();
+        let Some(w) = self.engine_view() else { return };
+        wvext::identity(w, &url, move |c, agent| {
             let _ = proxy.send_event(UserEvent::DlGo(id, c, agent));
         });
     }
@@ -3721,12 +4532,13 @@ impl Browser {
         if self.panel.as_deref() != Some("links") {
             self.toggle_panel("links");
         }
-        let _ = self.ui.evaluate_script(&format!("rb.grab({g})"));
+        screens::found(&g);
     }
 
     fn add_links(&mut self, v: &Value) {
         let (later, page) = (v["later"].as_bool().unwrap_or(false), v["page"].as_str().unwrap_or("").to_string());
-        let (dirs, normal) = (self.dirs(), wvext::default_dir(&self.ui));
+        // (the engine is not started only to be asked for the folder)
+        let (dirs, normal) = (self.dirs(), self.engine_view().map_or_else(system::downloads_dir, wvext::default_dir));
         for x in v["urls"].as_array().into_iter().flatten().take(2000) {
             let (url, hint) = (x[0].as_str().unwrap_or(""), x[1].as_str().unwrap_or(""));
             let busy = |d: &Download| d.url == url && d.engine && d.state != "done";
@@ -3888,9 +4700,11 @@ impl Browser {
     }
 
     fn push_dl(&self) {
-        if self.ui_ready {
+        {
             // the whole list only while it is on screen; it can be hundreds long
-            let full = self.panel.as_deref() == Some("downloads");
+            if self.panel.as_deref() == Some("downloads") {
+                screens::call("downloads", &json!(self.downloads));
+            }
             let rank = |d: &Download| match d.state.as_str() {
                 "downloading" | "waiting" => 0,
                 "failed" => 1,
@@ -3902,8 +4716,7 @@ impl Browser {
                 self.shelf.iter().filter_map(|id| self.downloads.iter().find(|d| d.id == *id)).collect();
             bar.sort_by_key(|d| rank(d));
             let (n, bar) = (bar.len(), &bar[..bar.len().min(3)]);
-            let all = if full { json!(self.downloads) } else { Value::Null };
-            let _ = self.ui.evaluate_script(&format!("rb.dl({},{},{})", json!(bar), n, all));
+            native::call("dl", &json!([bar, n]));
         }
     }
 
@@ -3948,9 +4761,7 @@ impl Browser {
             }
         }
         parts.sort_by_key(|x| std::cmp::Reverse(x.1));
-        if self.ui_ready {
-            let _ = self.ui.evaluate_script(&format!("rb.parts({})", json!(parts)));
-        }
+        screens::call("memory", &json!(parts));
     }
 
     /// The engine's processes that may be slowed down or trimmed. Never the graphics process: it
@@ -4003,6 +4814,11 @@ impl Browser {
     }
 
     fn tick(&mut self) {
+        self.rest();
+        if self.tidy.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+            self.tidy = None;
+            give_back();
+        }
         self.measure();
         self.check_minimized();
         self.check_front();
@@ -4128,19 +4944,22 @@ impl Browser {
         if self.data_dirty {
             self.save_data();
         }
+        // a switch that nothing came of goes back
+        if self.crx_want.values().any(|w| w.1.elapsed() > Duration::from_secs(8)) {
+            self.crx_want.clear();
+            self.push_lists();
+        }
         self.push_mem();
     }
 
     // ---------------------------------------------------------- pushing state to the UI
 
     fn push_mem(&self) {
-        if self.ui_ready {
-            let _ = self.ui.evaluate_script(&format!("rb.mem({})", self.mem_mb));
-        }
+        native::call("mem", &json!(self.mem_mb));
     }
 
     fn push_state(&self) {
-        if !self.ui_ready || self.tabs.is_empty() {
+        if self.tabs.is_empty() {
             return;
         }
         let t = &self.tabs[self.active];
@@ -4186,14 +5005,24 @@ impl Browser {
             "can_pin": t.url.starts_with("http") && self.home.len() < homepage::MAX_SITES,
             "dl_active": self.downloads.iter().filter(|d| d.state == "downloading").count(),
         });
-        let _ = self.ui.evaluate_script(&format!("rb.state({})", st));
+        native::call("state", &st);
+        screens::call("state", &st);
     }
 
     fn push_lists(&self) {
-        if !self.ui_ready {
-            return;
+        match self.panel.as_deref().unwrap_or("") {
+            "history" => screens::call("history", &json!(self.history.iter().rev().take(500).collect::<Vec<_>>())),
+            "bookmarks" => screens::call("bookmarks", &json!(self.bookmarks)),
+            "stats" => screens::call("stats", &json!(self.stats)),
+            "downloads" => screens::call("downloads", &json!(self.downloads)),
+            "settings" => self.push_update(),
+            "extensions" => screens::call("extensions", &self.ext_list()),
+            _ => {}
         }
-        let hist: Vec<&HistoryItem> = self.history.iter().rev().take(500).collect();
+    }
+
+    /// Everything on the Extensions screen.
+    fn ext_list(&self) -> Value {
         let exts: Vec<Value> = self
             .extensions
             .iter()
@@ -4208,14 +5037,11 @@ impl Browser {
                 let dir = crx_dir().join(id);
                 let (name, version) = webstore::describe(&dir)?;
                 Some(json!({"id": id, "name": name, "version": version,
-                            "enabled": self.crx_loaded.get(id).copied().unwrap_or(false),
+                            "enabled": self.crx_want.get(id).map(|w| w.0).or(self.crx_loaded.get(id).copied()).unwrap_or(!self.settings.crx_off.contains(id)),
                             "page": webstore::page_url(id, &dir).is_some()}))
             })
             .collect();
-        let stats = if self.panel.as_deref() == Some("stats") { json!(self.stats) } else { Value::Null };
-        let j = json!({"stats": stats, "history": hist, "bookmarks": self.bookmarks, "downloads": self.downloads,
-                       "extensions": exts, "chrome": chrome});
-        let _ = self.ui.evaluate_script(&format!("rb.lists({})", j));
+        json!({"extensions": exts, "chrome": chrome, "busy": self.crx_busy})
     }
 
     // ---------------------------------------------------------- event dispatch
@@ -4223,10 +5049,14 @@ impl Browser {
     fn on_event(&mut self, ev: UserEvent) {
         match ev {
             UserEvent::Ui(m) => self.handle_ui(&m),
-            UserEvent::Url(id, u) => self.on_url(id, u),
+            UserEvent::Url(id, u) => {
+                self.on_url(id, u);
+                self.page_seen(id);
+            }
             UserEvent::Title(id, t) => self.on_title(id, t),
             UserEvent::Fullscreen(id, on) => self.on_fullscreen(id, on),
             UserEvent::Home(id, raw) => self.on_home(id, &raw),
+            UserEvent::Film(n, w) => self.on_film(n, w),
             UserEvent::HomeLogo(url, img) => self.on_home_logo(url, img),
             UserEvent::PageClick => self.set_menu(false),
             UserEvent::TrBack(id) => {
@@ -4257,7 +5087,7 @@ impl Browser {
             UserEvent::Front => self.check_front(),
             UserEvent::FsNoteOver => {
                 self.fs_note = false;
-                let _ = self.ui.evaluate_script("rb.fs(null)");
+                native::call("fs", &Value::Null);
                 self.apply_layout();
             }
             UserEvent::Update(s) => self.on_update(s),
@@ -4281,6 +5111,7 @@ impl Browser {
             UserEvent::CrxReady(res) => self.on_crx_ready(res),
             UserEvent::CrxAdded(id, name, r) => self.on_crx_added(id, name, r),
             UserEvent::CrxChanged => self.crx_refresh(),
+            UserEvent::CrxMissing(id) => self.crx_again(id),
             UserEvent::CrxState(l) => {
                 self.crx_loaded = l.into_iter().collect();
                 if !self.crx_checked {
@@ -4288,10 +5119,21 @@ impl Browser {
                     for id in crx_installed() {
                         if !self.crx_loaded.contains_key(&id) {
                             let changed = self.crx_changed();
-                            chrome_ext::add(&self.ui, &crx_dir().join(&id), move |_| changed());
+                            if let Some(w) = self.engine_view() {
+                                chrome_ext::add(w, &crx_dir().join(&id), move |_| changed());
+                            }
                         }
                     }
                 }
+                // remembered, so that the list can be shown without the engine
+                let have = crx_installed();
+                let off: Vec<String> = have.iter().filter(|i| self.crx_loaded.get(*i) == Some(&false)).cloned().collect();
+                if off != self.settings.crx_off || !self.settings.crx_seen {
+                    (self.settings.crx_off, self.settings.crx_seen) = (off, true);
+                    save_json("settings.json", &self.settings);
+                }
+                let now = &self.crx_loaded;
+                self.crx_want.retain(|id, w| now.get(id) != Some(&w.0) && w.1.elapsed() < Duration::from_secs(5));
                 self.push_lists();
             }
         }
@@ -4303,6 +5145,9 @@ impl Browser {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some(engine::ARG) {
         return dlhelper::run();
+    }
+    if std::env::args().nth(1).as_deref() == Some(maker::ARG) {
+        return maker::run();
     }
     // there is no console to show a crash, so it is written down
     let normal = std::panic::take_hook();
@@ -4366,11 +5211,21 @@ fn get_webview2() -> bool {
     }
 }
 
-/// The toolbar's page has loaded.
-static UI_THERE: AtomicBool = AtomicBool::new(false);
 
 /// Given to the program when it starts itself anew.
 const AGAIN: &str = "--again";
+
+/// Writes down when a process of the engine ends by itself.
+fn watch_engine(w: &WebView) {
+    wvext::on_failed(w, |what| {
+        let file = data_dir().join("engine-log.txt");
+        let old = fs::read_to_string(&file).unwrap_or_default();
+        let from = old.len().saturating_sub(8000);
+        let old = old.get(from..).unwrap_or("");
+        let (day, m) = system::local_now();
+        let _ = fs::write(&file, format!("{old}{day} {:02}:{:02} {} {what}\r\n", m / 60, m % 60, env!("CARGO_PKG_VERSION")));
+    });
+}
 
 fn start() -> wry::Result<()> {
     // a second one would write over the settings of the first; that one shows its window instead
@@ -4379,6 +5234,20 @@ fn start() -> wry::Result<()> {
     }
     use_fixed_profile();
     let mut settings: Settings = load_json("settings.json");
+    let _ = fs::remove_file(data_dir().join("wallpaper.small")); // from before 0.19.1
+    // what was left when Interust ended in the middle of making one
+    let _ = fs::remove_file(film_part());
+    let _ = fs::remove_file(data_dir().join("wallpaper.small")); // of versions before 0.19
+    for k in ["video/mp4", "video/webm", "image/gif", "image/webp"] {
+        let _ = fs::remove_file(film_source(k));
+    }
+    // these two are what 0 stands for now
+    if settings.wall_q == 1080 {
+        settings.wall_q = 0;
+    }
+    if settings.wall_fps == 30 {
+        settings.wall_fps = 0;
+    }
     if settings.heap_mb > 0 && settings.heap_mb < 512 {
         settings.heap_mb = 512; // older builds allowed caps that are too small for YouTube
     }
@@ -4395,6 +5264,7 @@ fn start() -> wry::Result<()> {
         .with_window_icon(icon)
         .with_decorations(false)
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(600.0, 380.0))
         .build(&event_loop)
         .unwrap();
 
@@ -4405,59 +5275,29 @@ fn start() -> wry::Result<()> {
     popup_rules(&settings);
     let cfg = Arc::new(Mutex::new(cfg_json(&settings, seed)));
 
-    let ui_proxy = proxy.clone();
-    let ctx: Arc<Mutex<Vec<Value>>> = Arc::default();
-    let ui_ctx = ctx.clone();
-    let size = window.inner_size().to_logical::<f64>(window.scale_factor());
-    let ui = tune(WebViewBuilder::new())
-        .with_bounds(Rect {
-            position: LogicalPosition::new(0.0, 0.0).into(),
-            size: LogicalSize::new(size.width, size.height).into(),
-        })
-        .with_html(UI_HTML)
-        // Once our own page is there, nothing else may ever open in this view: whatever is shown in
-        // it can steer the browser.
-        .with_navigation_handler(|u| !UI_THERE.load(Ordering::Relaxed) && bridge::is_own(&u))
-        .with_new_window_req_handler(|_| false)
-        .build_as_child(&window)?;
     let p_front = proxy.clone();
     front::watch(move || {
         let _ = p_front.send_event(UserEvent::Front);
     });
-    wvext::no_drop(&ui);
-    wvext::on_failed(&ui, |what| {
-        let file = data_dir().join("engine-log.txt");
-        let old = fs::read_to_string(&file).unwrap_or_default();
-        let from = old.len().saturating_sub(8000);
-        let old = old.get(from..).unwrap_or("");
-        let (day, m) = system::local_now();
-        let _ = fs::write(&file, format!("{old}{day} {:02}:{:02} {} {what}\r\n", m / 60, m % 60, env!("CARGO_PKG_VERSION")));
+    let ui_proxy = proxy.clone();
+    use tao::platform::windows::WindowExtWindows;
+    native::start(window.hwnd() as isize, move |m| {
+        let _ = ui_proxy.send_event(UserEvent::Ui(m));
     });
-    wvext::on_message(&ui, move |source, m| {
-        if !bridge::is_own(source) {
-            return;
-        }
-        UI_THERE.store(true, Ordering::Relaxed);
-        // sent just before a right-click menu opens, so it must not wait in the event queue
-        if let Some(m) = m.strip_prefix("ctx:") {
-            if let Ok(mut g) = ui_ctx.lock() {
-                *g = serde_json::from_str(m).unwrap_or_default();
-            }
-            return;
-        }
-        let _ = ui_proxy.send_event(UserEvent::Ui(m.to_string()));
+    let ui_proxy = proxy.clone();
+    screens::start(window.hwnd() as isize, move |m| {
+        let _ = ui_proxy.send_event(UserEvent::Ui(m));
     });
-    let menu_proxy = proxy.clone();
-    wvext::ui_menu(&ui, ctx, move |cmd| {
-        let _ = menu_proxy.send_event(UserEvent::Ui(cmd));
-    });
-
-    let mut browser = Browser::new(window, ui, proxy.clone(), settings, args, cfg, seed);
+    let mut browser = Browser::new(window, proxy.clone(), settings, args, cfg, seed);
     let tray_proxy = proxy.clone();
-    frame::listen(browser.hwnd());
+    let p_focus = proxy.clone();
+    frame::listen(browser.hwnd(), move || {
+        let _ = p_focus.send_event(UserEvent::Ui("{\"c\":\"refocus\"}".into()));
+    });
     tray::listen(browser.hwnd(), move |a| {
         let _ = tray_proxy.send_event(UserEvent::Tray(a));
     });
+    browser.check_film();
 
     let tick_proxy = proxy.clone();
     std::thread::spawn(move || loop {
