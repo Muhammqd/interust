@@ -318,7 +318,7 @@ pub fn call(name: &str, v: &Value) {
                 if n.was.is_null() {
                     n.was = g["theme"].clone();
                 }
-                let d = json!({"s": g, "restart": v["restart"]});
+                let d = json!({"s": g, "restart": v["restart"], "default": v["default"]});
                 if n.data != d {
                     n.data = d;
                     return true;
@@ -670,7 +670,7 @@ impl Screen {
                 self.build_stats(&mut b, &t, k, &empty);
             }
             "extensions" if !self.data.is_null() => self.build_extensions(&mut b, &t, k, &title),
-            "settings" if !self.data.is_null() => settings::settings(&mut b, &t, &self.data["s"], self.data["restart"] == true, &self.up, &self.done),
+            "settings" if !self.data.is_null() => settings::settings(&mut b, &t, &self.data["s"], self.data["restart"] == true, self.data["default"].as_bool(), &self.up, &self.done),
             "setup" if !self.data.is_null() => settings::setup(&mut b, &t, &self.data["s"], self.w, self.hh),
             _ => {}
         }

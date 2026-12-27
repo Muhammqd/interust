@@ -1,6 +1,6 @@
 [package]
 name = "interust"
-version = "0.24.0"
+version = "0.25.0"
 edition = "2021"
 # Mister Download Manager's engine is part of the program, so all of it is under its licence.
 license = "GPL-3.0-or-later"
@@ -35,7 +35,7 @@ aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.33"
 windows-core = "0.58"
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_MediaFoundation", "Win32_System_WinRT", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Time", "Win32_Globalization", "Win32_System_LibraryLoader", "Win32_Security", "Win32_Graphics_Gdi", "Win32_Graphics_DirectWrite", "Win32_Graphics_Imaging", "Win32_Graphics_Imaging_D2D", "Win32_Graphics_Direct2D_Common", "Win32_System_DataExchange", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "implement"] }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_MediaFoundation", "Win32_System_WinRT", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Time", "Win32_Globalization", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Environment", "Win32_Security", "Win32_Graphics_Gdi", "Win32_Graphics_DirectWrite", "Win32_Graphics_Imaging", "Win32_Graphics_Imaging_D2D", "Win32_Graphics_Direct2D_Common", "Win32_System_DataExchange", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "implement"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

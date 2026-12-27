@@ -13,6 +13,10 @@ SetCompressor /SOLID lzma
 !include WinVer.nsh
 !include x64.nsh
 
+; what Windows has to know to offer Interust as the browser for links (src/opener.rs writes the same)
+!define CLIENT "Software\Clients\StartMenuInternet\Interust"
+!define LINK "InterustURL"
+!define PAGE "InterustHTML"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Interust"
 Name "Interust"
 OutFile "Interust-Setup.exe"
@@ -139,6 +143,35 @@ Section
   WriteRegStr HKCU "${KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKCU "${KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${KEY}" "NoRepair" 1
+  ; Interust in the list of browsers in the Windows settings
+  WriteRegStr HKCU "Software\Classes\${LINK}" "" "Interust link"
+  WriteRegStr HKCU "Software\Classes\${LINK}" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\${LINK}\DefaultIcon" "" "$INSTDIR\interust.exe,0"
+  WriteRegStr HKCU "Software\Classes\${LINK}\Application" "ApplicationName" "Interust"
+  WriteRegStr HKCU "Software\Classes\${LINK}\Application" "ApplicationIcon" "$INSTDIR\interust.exe,0"
+  WriteRegStr HKCU "Software\Classes\${LINK}\shell\open\command" "" '"$INSTDIR\interust.exe" --open "%1"'
+  WriteRegStr HKCU "Software\Classes\${PAGE}" "" "Interust page"
+  WriteRegStr HKCU "Software\Classes\${PAGE}\DefaultIcon" "" "$INSTDIR\interust.exe,0"
+  WriteRegStr HKCU "Software\Classes\${PAGE}\Application" "ApplicationName" "Interust"
+  WriteRegStr HKCU "Software\Classes\${PAGE}\Application" "ApplicationIcon" "$INSTDIR\interust.exe,0"
+  WriteRegStr HKCU "Software\Classes\${PAGE}\shell\open\command" "" '"$INSTDIR\interust.exe" --open "%1"'
+  WriteRegStr HKCU "${CLIENT}" "" "Interust"
+  WriteRegStr HKCU "${CLIENT}\DefaultIcon" "" "$INSTDIR\interust.exe,0"
+  WriteRegStr HKCU "${CLIENT}\shell\open\command" "" '"$INSTDIR\interust.exe"'
+  WriteRegStr HKCU "${CLIENT}\Capabilities" "ApplicationName" "Interust"
+  WriteRegStr HKCU "${CLIENT}\Capabilities" "ApplicationDescription" "A web browser that stays light on memory."
+  WriteRegStr HKCU "${CLIENT}\Capabilities" "ApplicationIcon" "$INSTDIR\interust.exe,0"
+  WriteRegStr HKCU "${CLIENT}\Capabilities\StartMenu" "StartMenuInternet" "Interust"
+  WriteRegStr HKCU "${CLIENT}\Capabilities\URLAssociations" "http" "${LINK}"
+  WriteRegStr HKCU "${CLIENT}\Capabilities\URLAssociations" "https" "${LINK}"
+  WriteRegStr HKCU "${CLIENT}\Capabilities\FileAssociations" ".htm" "${PAGE}"
+  WriteRegStr HKCU "${CLIENT}\Capabilities\FileAssociations" ".html" "${PAGE}"
+  WriteRegStr HKCU "${CLIENT}\Capabilities\FileAssociations" ".xht" "${PAGE}"
+  WriteRegStr HKCU "${CLIENT}\Capabilities\FileAssociations" ".xhtml" "${PAGE}"
+  WriteRegStr HKCU "${CLIENT}\Capabilities\FileAssociations" ".pdf" "${PAGE}"
+  WriteRegStr HKCU "${CLIENT}\Capabilities\FileAssociations" ".svg" "${PAGE}"
+  WriteRegStr HKCU "Software\RegisteredApplications" "Interust" "${CLIENT}\Capabilities"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   ${GetSize} "$INSTDIR" "/S=0K /G=0" $0 $1 $2
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKCU "${KEY}" "EstimatedSize" "$0"
@@ -159,6 +192,11 @@ Section "Uninstall"
   Delete "$DESKTOP\Interust.lnk"
   DeleteRegKey HKCU "${KEY}"
   DeleteRegKey HKCU "Software\Interust"
+  DeleteRegValue HKCU "Software\RegisteredApplications" "Interust"
+  DeleteRegKey HKCU "${CLIENT}"
+  DeleteRegKey HKCU "Software\Classes\${LINK}"
+  DeleteRegKey HKCU "Software\Classes\${PAGE}"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Also delete your bookmarks, history, settings and sign-ins? This cannot be undone.$\r$\n$\r$\nDownloaded files are not touched." /SD IDNO IDNO keep
     RMDir /r "$APPDATA\Interust"
     RMDir /r "$LOCALAPPDATA\Interust"

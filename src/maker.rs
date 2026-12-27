@@ -156,7 +156,7 @@ impl Out {
         if far {
             film::halve(p, &mut self.half);
         }
-        film::compose(if far { &self.half } else { p }, self.size, 0, [0; 3], None, &mut self.lines, &mut self.small);
+        film::compose(if far { &self.half } else { p }, self.size, 0, [0; 3], &[], &mut self.lines, &mut self.small);
         self.jpeg.clear();
         let mut c = jpeg_encoder::Encoder::new(&mut self.jpeg, self.quality);
         c.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);

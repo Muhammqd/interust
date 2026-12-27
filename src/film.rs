@@ -44,7 +44,8 @@ pub fn tail(n: u32, ms: u32) -> [u8; 16] {
     t
 }
 
-/// What lies over the film: heading, search box, sites. `own`: its colours; `through`: how much of the
+/// One part of what lies over the film: heading, search box, sites. Such parts never lie over each other.
+/// `own`: its colours; `through`: how much of the
 /// film is still seen, for each colour of each point (255: all).
 pub struct Over {
     pub x: usize,
@@ -64,7 +65,7 @@ struct Want {
     dim: u32,
     /// blue, green, red
     bg: [u32; 3],
-    over: Option<Arc<Over>>,
+    over: Arc<Vec<Over>>,
     again: bool,
 }
 #[derive(Default)]
@@ -87,7 +88,7 @@ impl Film {
         let (n, ms) = check(file)?;
         let f = File::open(file).ok()?;
         let s = Arc::new(Shared {
-            want: Mutex::new(Want { quit: false, play: false, w: 0, h: 0, dim: 0, bg: [0; 3], over: None, again: false }),
+            want: Mutex::new(Want { quit: false, play: false, w: 0, h: 0, dim: 0, bg: [0; 3], over: Arc::default(), again: false }),
             wake: Condvar::new(),
             out: Mutex::default(),
         });
@@ -117,9 +118,9 @@ impl Film {
             true
         });
     }
-    pub fn over(&self, o: Over) {
+    pub fn over(&self, o: Vec<Over>) {
         self.change(|w| {
-            w.over = Some(Arc::new(o));
+            w.over = Arc::new(o);
             w.again = true;
             true
         });
@@ -325,7 +326,7 @@ fn run(s: &Shared, f: File, n: u32, total: u32, told: impl Fn()) {
         }
         if new || again {
             if let Ok(mut o) = s.out.lock() {
-                compose(&pic, size, dim, bg, over.as_deref(), &mut lines, &mut o);
+                compose(&pic, size, dim, bg, &over, &mut lines, &mut o);
             }
             told();
         }
@@ -343,7 +344,7 @@ pub struct Lines {
 }
 
 /// The picture so large that it covers everything, the veil over it, and what lies above.
-pub fn compose(p: &Pic, (w, h): (usize, usize), dim: u32, bg: [u32; 3], over: Option<&Over>, l: &mut Lines, o: &mut Shown) {
+pub fn compose(p: &Pic, (w, h): (usize, usize), dim: u32, bg: [u32; 3], over: &[Over], l: &mut Lines, o: &mut Shown) {
     o.px.resize(w * h * 4, 0);
     if o.px.capacity() > w * h * 8 {
         o.px.shrink_to_fit();
@@ -416,7 +417,7 @@ pub fn compose(p: &Pic, (w, h): (usize, usize), dim: u32, bg: [u32; 3], over: Op
                 }
             }
         }
-        if let Some(v) = over.filter(|v| y >= v.y && y < v.y + v.h && v.x < w) {
+        for v in over.iter().filter(|v| y >= v.y && y < v.y + v.h && v.x < w) {
             let n = v.w.min(w - v.x) * 4;
             let s = (y - v.y) * v.w * 4;
             for ((d, own), t) in row[v.x * 4..v.x * 4 + n].iter_mut().zip(&v.own[s..s + n]).zip(&v.through[s..s + n]) {
@@ -458,17 +459,17 @@ mod tests {
         let p = Pic { w, h, px };
         let mut o = Shown::default();
         // the same size without a veil: nothing changes
-        compose(&p, (w, h), 0, [0; 3], None, &mut Lines::default(), &mut o);
+        compose(&p, (w, h), 0, [0; 3], &[], &mut Lines::default(), &mut o);
         assert!(o.px.chunks(4).zip(p.px.chunks(4)).all(|(a, b)| a[..3].iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 1)));
         // all sizes, wider and higher ones, with a box that hangs over the edge
         for (a, b) in [(1, 1), (640, 100), (100, 640), (1919, 987), (3, 500)] {
             let v = Over { x: a / 2, y: b / 2, w: 40, h: 20, own: vec![9; 40 * 20 * 4], through: vec![0; 40 * 20 * 4] };
-            compose(&p, (a, b), 77, [10, 20, 30], Some(&v), &mut Lines::default(), &mut o);
+            compose(&p, (a, b), 77, [10, 20, 30], &[v], &mut Lines::default(), &mut o);
             assert_eq!(o.px.len(), a * b * 4);
             assert_eq!(o.px[(b / 2 * a + a / 2) * 4], 9);
         }
         // all veil: only its colour
-        compose(&p, (50, 50), 256, [10, 20, 30], None, &mut Lines::default(), &mut o);
+        compose(&p, (50, 50), 256, [10, 20, 30], &[], &mut Lines::default(), &mut o);
         assert!(o.px.chunks(4).all(|c| c[..3] == [10, 20, 30]));
     }
 }

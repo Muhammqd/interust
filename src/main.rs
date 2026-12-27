@@ -11,6 +11,7 @@ mod form;
 mod frame;
 mod maker;
 mod front;
+mod homelook;
 mod homepage;
 mod lists;
 #[cfg(windows)]
@@ -23,6 +24,7 @@ mod paint;
 mod pics;
 #[cfg(windows)]
 mod links;
+mod opener;
 mod screens;
 mod settings;
 mod popups;
@@ -311,18 +313,6 @@ fn film_part() -> PathBuf {
 }
 fn film_file() -> PathBuf {
     data_dir().join("wallpaper.film")
-}
-
-/// Moves a film whose pieces have all come in to its place, if it is what the page says it is.
-fn take_film(part: &Path, to: &Path, kind: &str, size: u64) -> bool {
-    let mut head = [0u8; 16];
-    let whole = size > 0 && size <= homepage::MOVE_MAX && fs::metadata(part).is_ok_and(|m| m.len() == size);
-    let right = whole && fs::File::open(part).and_then(|mut f| f.read_exact(&mut head)).is_ok() && homepage::is_moving(kind, &head);
-    let ok = right && fs::rename(part, to).is_ok();
-    if !ok {
-        let _ = fs::remove_file(part);
-    }
-    ok
 }
 
 fn data_dir() -> PathBuf {
@@ -938,6 +928,11 @@ fn crx_installed() -> Vec<String> {
     v
 }
 
+/// As JavaScript that is safe inside a <script> element, and among the places that start_page() fills in.
+fn in_script(v: &Value) -> String {
+    v.to_string().replace('<', "\\u003c").replace("__", "\\u005f\\u005f")
+}
+
 fn message_box(title: &str, text: &str) {
     let _ = rfd::MessageDialog::new().set_title(title).set_description(text).show();
 }
@@ -951,6 +946,8 @@ const ZOOMS: [f64; 17] = [
 #[derive(Debug)]
 enum UserEvent {
     Tray(tray::Act),
+    /// a link from another program
+    Link(String),
     /// open the next tab of the last time
     Restore,
     Ui(String),
@@ -1065,7 +1062,7 @@ enum Home {
     No,
     /// the home page that Interust draws itself (native.rs)
     Own,
-    /// the home page as a web page, for moving wallpapers and while it is being changed (start.html)
+    /// the home page as a web page, for moving wallpapers that Windows cannot play (start.html)
     Web,
 }
 
@@ -1189,8 +1186,6 @@ struct Browser {
     wall_sent: bool,
     /// the film being made: its number, the process, for which quality, and what a new wallpaper is (video/mp4 ...)
     making: Option<(u64, std::process::Child, String, Option<String>)>,
-    /// the piece of a new wallpaper that comes next
-    wall_next: u64,
     /// the same for the film that a home page (its number) is making
     film_next: (u64, u64),
     update: Option<update::State>,
@@ -1214,6 +1209,14 @@ struct Browser {
     crx_busy: bool,
     crx_checked: bool,
     home: Vec<homepage::Site>,
+    /// where everything on the home page is
+    look: homelook::Look,
+    /// how both were before each change in "Customize", and which time it was opened
+    undo: (u64, Vec<(Vec<homepage::Site>, homelook::Look)>),
+    /// our own home page is there in place of the web page, to be changed: 2 while it is on its way
+    home_own: u8,
+    /// does Windows open links here? (asked while the settings are open)
+    default: Option<bool>,
     /// addresses whose logo was already looked for
     home_tried: HashSet<String>,
     /// three-dots menu open
@@ -1298,7 +1301,6 @@ impl Browser {
             wall_word: bridge::secret(),
             wall_sent: false,
             making: None,
-            wall_next: u64::MAX,
             film_next: (0, u64::MAX),
             last_popup: Instant::now()
                 .checked_sub(Duration::from_secs(10))
@@ -1319,6 +1321,10 @@ impl Browser {
                 .ok()
                 .and_then(|s| homepage::parse(&s))
                 .unwrap_or_else(homepage::defaults),
+            look: fs::read_to_string(data_dir().join("home-look.json")).ok().and_then(|s| homelook::Look::parse(&s)).unwrap_or_default(),
+            undo: Default::default(),
+            home_own: 0,
+            default: None,
             home_tried: HashSet::new(),
             menu: false,
             tr_active: 0,
@@ -1548,6 +1554,36 @@ impl Browser {
         true
     }
 
+    /// A link that another program opens. `first`: Interust was started for it.
+    fn on_link(&mut self, link: &str, first: bool) {
+        let Some(link) = opener::clean(link) else { return };
+        self.leave_full();
+        // the empty page of the start is there for it
+        let empty = self.tabs.get(self.active).is_some_and(|t| t.url.is_empty() && !t.incognito);
+        if first && empty {
+            self.panel = None; // (the first setup comes the next time)
+            self.apply_layout();
+            self.navigate(&link);
+            self.show_active();
+            self.push_state();
+        } else {
+            self.show_window();
+            self.new_tab(Some(link), false, None);
+            self.apply_layout();
+        }
+    }
+
+    /// Asks Windows whether links open here, for the settings.
+    fn check_default(&mut self) {
+        if self.panel.as_deref() == Some("settings") {
+            let now = opener::is_default();
+            if now != self.default {
+                self.default = now;
+                self.push_state();
+            }
+        }
+    }
+
     /// Show the window, wherever it is.
     fn show_window(&mut self) {
         if self.in_tray {
@@ -1675,6 +1711,7 @@ impl Browser {
             .replace("__SEARCH__", ENGINES[self.settings.engine.min(3)].1)
             .replace("__WORD__", &self.home_word)
             .replace("__HOME__", &self.home_json())
+            .replace("__LOOK__", &self.look_json())
     }
 
     fn make_webview(&self, id: u64, url: Option<&str>, incognito: bool, behind: bool, later: bool) -> wry::Result<WebView> {
@@ -1827,7 +1864,7 @@ impl Browser {
     /// Does the home page have to be a web page? Only for a moving wallpaper that could not be made into a film.
     fn web_home(&self) -> bool {
         let s = &self.settings;
-        s.wallpaper && s.wall_play && !s.wall_move.is_empty() && s.wall_made.starts_with(['x', 'z']) && s.wall_made[1..] == self.wall_key() && !system::battery_saver()
+        self.home_own == 0 && s.wallpaper && s.wall_play && !s.wall_move.is_empty() && s.wall_made.starts_with(['x', 'z']) && s.wall_made[1..] == self.wall_key() && !system::battery_saver()
     }
 
     /// Is the moving wallpaper there in the form that Interust plays itself (film.rs)? While one of another
@@ -2255,6 +2292,7 @@ impl Browser {
         self.focus_page();
         self.push_lists();
         self.push_state();
+        self.check_default();
         if self.panel.as_deref() == Some("memory") {
             self.measure();
             self.push_mem();
@@ -2692,12 +2730,13 @@ impl Browser {
             }
             "restart" => self.restart(),
             "update_check" => self.check_update(),
-            "wallpaper" => self.set_wallpaper(None, "", "", 0),
+            "wallpaper" => self.set_wallpaper(""),
             "wall_choose" => self.choose_wallpaper(),
             "home_set" => {
                 if let Some(site) = homepage::parse(&json!([v["site"]]).to_string()).and_then(|mut l| l.pop()) {
+                    self.home_before();
                     match v["i"].as_u64().map(|i| i as usize) {
-                        Some(i) if i < self.home.len() => self.home[i] = site,
+                        Some(i) if i < self.home.len() => self.home[i] = homepage::Site { at: self.home[i].at, ..site },
                         None if self.home.len() < homepage::MAX_SITES => self.home.push(site),
                         _ => return,
                     }
@@ -2707,15 +2746,69 @@ impl Browser {
             "home_move" => {
                 let (from, to) = (v["from"].as_u64().unwrap_or(u64::MAX) as usize, v["to"].as_u64().unwrap_or(u64::MAX) as usize);
                 if from.max(to) < self.home.len() {
+                    self.home_before();
                     let x = self.home.remove(from);
-                    self.home.insert(to, x);
+                    self.home.insert(to, homepage::Site { at: None, ..x });
                     self.home_changed();
                 }
             }
             "home_del" => {
                 if let Some(i) = v["i"].as_u64().map(|i| i as usize).filter(|i| *i < self.home.len()) {
+                    self.home_before();
                     self.home.remove(i);
                     self.home_changed();
+                }
+            }
+            "home_place" => {
+                let (what, at) = (s("what"), serde_json::from_value::<homelook::Place>(v["at"].clone()).ok().and_then(homelook::Place::clean));
+                self.home_before();
+                match what.strip_prefix("s:") {
+                    Some(i) => {
+                        if let Some(x) = i.parse::<usize>().ok().and_then(|i| self.home.get_mut(i)) {
+                            x.at = at;
+                        }
+                    }
+                    None => self.look.place(&what, at),
+                }
+                self.home_changed();
+            }
+            "home_hide" | "home_show" => {
+                self.home_before();
+                if s("c") == "home_hide" {
+                    self.look.hide(&s("what"));
+                } else {
+                    self.look.show(&s("what"));
+                }
+                self.home_changed();
+            }
+            "home_words" => {
+                if let Ok(w) = serde_json::from_value::<homelook::Words>(v["words"].clone()) {
+                    self.home_before();
+                    self.look.write(&s("id"), w);
+                    self.home_changed();
+                }
+            }
+            "home_reset" => {
+                self.home_before();
+                self.look = Default::default();
+                for x in &mut self.home {
+                    x.at = None;
+                }
+                self.home_changed();
+            }
+            "home_undo" => {
+                if let Some((sites, look)) = self.undo.1.pop() {
+                    (self.home, self.look) = (sites, look);
+                    self.home_changed();
+                }
+            }
+            "home_done" => self.home_done(),
+            "home_edit" => self.home_edit(false),
+            "default" => {
+                if !opener::register() {
+                    message_box("Default browser", "Interust could not enter itself in the list of browsers of Windows.");
+                } else if !opener::settings() {
+                    message_box("Default browser", "Open the Windows settings, then Apps, Default apps, Interust, and choose it there for HTTP and HTTPS.");
                 }
             }
             "open_behind" => {
@@ -2893,19 +2986,69 @@ impl Browser {
 
     // ---------------------------------------------------------- home page sites
 
-    /// The list as JavaScript that is safe inside a <script> element.
     fn home_json(&self) -> String {
-        json!(self.home).to_string().replace('<', "\\u003c")
+        in_script(&json!(self.home))
+    }
+
+    fn look_json(&self) -> String {
+        in_script(&json!(self.look))
+    }
+
+    /// Before something on the home page changes: "Undo" goes back to this.
+    fn home_before(&mut self) {
+        let Some(n) = native::editing() else {
+            self.undo.1.clear();
+            return;
+        };
+        if self.undo.0 != n {
+            self.undo = (n, Vec::new());
+        }
+        if self.undo.1.len() >= 15 {
+            self.undo.1.remove(0);
+        }
+        self.undo.1.push((self.home.clone(), self.look.clone()));
+    }
+
+    /// "Customize", from anywhere: on the home page of the tab in front, or on one in a new tab.
+    fn home_edit(&mut self, add: bool) {
+        self.close_panel();
+        if self.tabs.get(self.active).is_none_or(|t| t.home == Home::No || !t.url.is_empty()) {
+            self.new_tab(None, false, None);
+        }
+        if self.web_home() {
+            // the web page cannot be changed, ours can; it goes back afterwards
+            self.home_own = 2;
+            self.settle_home(self.active);
+        }
+        self.show_active();
+        native::customize();
+        self.home_own = self.home_own.min(1);
+        if add {
+            native::add_site();
+        }
+        self.push_state();
+    }
+
+    /// "Customize" was closed.
+    fn home_done(&mut self) {
+        self.undo.1 = Vec::new();
+        if std::mem::take(&mut self.home_own) > 0 && self.active < self.tabs.len() {
+            self.settle_home(self.active);
+            self.show_active();
+        }
     }
 
     fn push_sites(&self) {
+        let undo = native::editing().is_some_and(|n| n == self.undo.0) && !self.undo.1.is_empty();
+        native::call("home_look", &json!({"look": self.look, "undo": undo}));
         native::call("sites", &json!(self.home));
     }
 
     fn home_changed(&mut self) {
         save_json("home.json", &self.home);
+        save_json("home-look.json", &self.look);
         self.push_sites();
-        let js = format!("window.__rbHome&&window.__rbHome({})", self.home_json());
+        let js = format!("window.__rbHome&&window.__rbHome({},{})", self.home_json(), self.look_json());
         for t in self.tabs.iter().filter(|t| t.url.is_empty() && !t.discarded) {
             let _ = t.webview.evaluate_script(&js);
         }
@@ -2929,11 +3072,9 @@ impl Browser {
         if !self.tabs.iter().any(|t| t.id == id && t.url.is_empty()) {
             return;
         }
-        if raw == "done" {
-            // changed as wished: back to our own home page
-            if let Some(i) = self.tabs.iter().position(|t| t.id == id && t.home == Home::Web).filter(|_| !self.web_home()) {
-                self.drop_page(i);
-                self.to_home(i);
+        if raw == "edit" || raw == "add" {
+            if self.tabs.get(self.active).is_some_and(|t| t.id == id) {
+                self.home_edit(raw == "add");
             }
             return;
         }
@@ -2944,7 +3085,7 @@ impl Browser {
         if raw == "wallbad" {
             // neither Windows nor the web engine can play it
             if self.settings.wall_made.starts_with('z') {
-                self.set_wallpaper(None, "", "", 0);
+                self.set_wallpaper("");
                 message_box("Wallpaper", BAD_FILM);
             }
             return;
@@ -2952,12 +3093,6 @@ impl Browser {
         if raw == "wall?" {
             // read from the disk each time, so that the picture takes no memory in between
             return self.show_wallpaper(Some(id), false);
-        }
-        if let Some(img) = raw.strip_prefix("wall=") {
-            return self.set_wallpaper(Some(id), img, "", 0);
-        }
-        if let Some((kind, (size, img))) = raw.strip_prefix("wallm=").and_then(|x| x.split_once('|')).and_then(|(k, x)| Some((k, x.split_once('|')?))) {
-            return self.set_wallpaper(Some(id), img, kind, size.parse().unwrap_or(0));
         }
         if let Some(x) = raw.strip_prefix("filmd=") {
             if let [wall, key, n, ms] = x.split('|').collect::<Vec<_>>()[..] {
@@ -2975,58 +3110,31 @@ impl Browser {
             }
             return;
         }
-        if let Some((n, b)) = raw.strip_prefix("wallp").and_then(|x| x.split_once(':')) {
-            return self.wall_piece(n.parse().unwrap_or(u64::MAX), b);
-        }
         if let Some((wall, n)) = raw.strip_prefix("wallv?").and_then(|x| x.split_once(':')) {
             if wall == self.wall_id.to_string() {
                 self.send_piece(id, n.parse().unwrap_or(u64::MAX));
             }
-            return;
-        }
-        if let Some(l) = homepage::parse(raw) {
-            self.home = l;
-            self.home_changed();
         }
     }
 
-    /// The next piece of a moving wallpaper that the user has chosen.
-    fn wall_piece(&mut self, n: u64, b64: &str) {
-        let part = data_dir().join("wallpaper.part");
-        if n == 0 {
-            let _ = fs::remove_file(&part);
-            self.wall_next = 0;
-        }
-        let b = webstore::unbase64(b64).filter(|b| n == self.wall_next && n <= homepage::MOVE_MAX / homepage::PIECE_IN && !b.is_empty());
-        let ok = b.is_some_and(|b| fs::OpenOptions::new().create(true).append(true).open(&part).and_then(|mut f| f.write_all(&b)).is_ok());
-        self.wall_next = if ok { n + 1 } else { u64::MAX }; // one lost piece, and the rest is of no use
-    }
-
-    /// `img`: the picture, or the still picture of a moving one that has just come in pieces.
-    /// `from`: the home page on which it was chosen.
-    fn set_wallpaper(&mut self, from: Option<u64>, img: &str, kind: &str, size: u64) {
-        let (file, part, film) = (data_dir().join("wallpaper.txt"), data_dir().join("wallpaper.part"), data_dir().join("wallpaper.bin"));
+    /// `img`: the picture, "" for none.
+    fn set_wallpaper(&mut self, img: &str) {
+        let file = data_dir().join("wallpaper.txt");
         if !img.is_empty() && !homepage::is_wallpaper(img) {
             return;
         }
-        if !kind.is_empty() {
-            if !take_film(&part, &film, kind, size) {
-                return;
-            }
-        } else {
-            let _ = fs::remove_file(&film);
-        }
+        let _ = fs::remove_file(data_dir().join("wallpaper.bin"));
+        let _ = fs::remove_file(data_dir().join("wallpaper.part"));
         if img.is_empty() {
             let _ = fs::remove_file(file);
         } else if fs::write(file, img).is_err() {
             return;
         }
-        self.wall_next = u64::MAX;
         self.film_next = (0, u64::MAX);
         let _ = fs::remove_file(film_part());
         self.wall_id += 1;
         self.settings.wallpaper = !img.is_empty();
-        self.settings.wall_move = kind.into();
+        self.settings.wall_move.clear();
         self.settings.wall_made.clear();
         self.stop_making();
         native::wallpaper(None, 0);
@@ -3035,7 +3143,7 @@ impl Browser {
         save_json("settings.json", &self.settings);
         // The engine keeps much of what a page once needed for unpacking pictures and videos. So every
         // home page that is a web page starts anew, in a process of its own, and the old ones end.
-        self.homes_anew(from.is_some());
+        self.homes_anew(false);
         self.push_state();
     }
 
@@ -3140,7 +3248,7 @@ impl Browser {
             let bg = paint::hex(&self.settings.theme.bg).unwrap_or((0, 0, 0));
             let bad = if head.get(4..8) == Some(b"ftyp") { BAD_FILM } else { "That file is not a picture Interust can open." };
             let img = pics::new_wallpaper(file, (m.width, m.height), bg).ok_or(bad)?;
-            self.set_wallpaper(None, &img, "", 0);
+            self.set_wallpaper(&img);
             return Ok(());
         };
         if size > homepage::MOVE_MAX {
@@ -3316,6 +3424,9 @@ impl Browser {
             return;
         }
         self.focused = on;
+        if on {
+            self.check_default(); // back from the Windows settings, perhaps
+        }
         native::film_play(on && !self.minimized);
         if self.settings.wall_move.is_empty() {
             return;
@@ -3936,7 +4047,7 @@ impl Browser {
         if self.tabs[i].url.is_empty() {
             let _ = self.tabs[i]
                 .webview
-                .evaluate_script(&format!("window.__rbHome&&window.__rbHome({})", self.home_json()));
+                .evaluate_script(&format!("window.__rbHome&&window.__rbHome({},{})", self.home_json(), self.look_json()));
         }
         // per-site zoom
         let host = host_of(&self.tabs[i].url);
@@ -4820,6 +4931,9 @@ impl Browser {
             give_back();
         }
         self.measure();
+        if self.home_own == 1 && native::editing().is_none() {
+            self.home_done(); // (left by going to another tab)
+        }
         self.check_minimized();
         self.check_front();
         if self.panel.as_deref() == Some("memory") {
@@ -4997,6 +5111,7 @@ impl Browser {
             "shield_off": self.settings.shield_off_hosts.contains(&host),
             "restart": build_args(&self.settings) != self.startup_args,
             "settings": self.settings,
+            "default": self.default,
             "theme": theme,
             "menu": self.menu,
             "after": self.after,
@@ -5107,6 +5222,7 @@ impl Browser {
                 }
                 tray::Act::Quit => self.quit(),
             },
+            UserEvent::Link(u) => self.on_link(&u, false),
             UserEvent::CrxRequest(link) => self.crx_install(&link),
             UserEvent::CrxReady(res) => self.on_crx_ready(res),
             UserEvent::CrxAdded(id, name, r) => self.on_crx_added(id, name, r),
@@ -5229,12 +5345,12 @@ fn watch_engine(w: &WebView) {
 
 fn start() -> wry::Result<()> {
     // a second one would write over the settings of the first; that one shows its window instead
-    if !tray::only_one(std::env::args().any(|a| a == AGAIN)) {
+    let link = opener::given();
+    if !tray::only_one(std::env::args().nth(1).as_deref() == Some(AGAIN), link.as_deref()) {
         return Ok(());
     }
     use_fixed_profile();
     let mut settings: Settings = load_json("settings.json");
-    let _ = fs::remove_file(data_dir().join("wallpaper.small")); // from before 0.19.1
     // what was left when Interust ended in the middle of making one
     let _ = fs::remove_file(film_part());
     let _ = fs::remove_file(data_dir().join("wallpaper.small")); // of versions before 0.19
@@ -5257,6 +5373,10 @@ fn start() -> wry::Result<()> {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    let p_link = proxy.clone();
+    opener::listen(move |u| {
+        let _ = p_link.send_event(UserEvent::Link(u));
+    });
 
     let icon = Icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok();
     let window = WindowBuilder::new()
@@ -5298,6 +5418,9 @@ fn start() -> wry::Result<()> {
         let _ = tray_proxy.send_event(UserEvent::Tray(a));
     });
     browser.check_film();
+    if let Some(u) = link {
+        browser.on_link(&u, true);
+    }
 
     let tick_proxy = proxy.clone();
     std::thread::spawn(move || loop {

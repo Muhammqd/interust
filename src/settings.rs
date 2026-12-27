@@ -221,7 +221,7 @@ impl Page<'_> {
 }
 
 /// `v`: the settings; `restart`: some of them wait for one; `up`: what is known about updates.
-pub fn settings(b: &mut Build, t: &Theme, v: &Value, restart: bool, up: &Value, done: &Option<Value>) {
+pub fn settings(b: &mut Build, t: &Theme, v: &Value, restart: bool, default: Option<bool>, up: &Value, done: &Option<Value>) {
     let mut p = Page { b, t, v, done };
     p.b.text("Settings", style(22.0).semi(), t.text, 0.0);
     if restart {
@@ -239,6 +239,12 @@ pub fn settings(b: &mut Build, t: &Theme, v: &Value, restart: bool, up: &Value, 
 
     p.sec("General");
     p.row("Search engine", "Used by the address bar and the new tab page", vec![p.numbers("engine", &[(0, "DuckDuckGo"), (1, "Google"), (2, "Bing"), (3, "Brave Search")], false)]);
+    let what = match default {
+        Some(true) => "Interust is your default browser: links in other programs open here",
+        Some(false) => "Links in other programs open in another browser. The button opens the Windows settings, where you choose Interust",
+        None => "For links in other programs. The button opens the Windows settings, where you choose Interust",
+    };
+    p.row("Default browser", what, vec![p.button(if default == Some(true) { "Windows settings" } else { "Make default\u{2026}" }, Act::Send(json!({"c": "default"})))]);
     let what = match p.num("on_close") {
         2 => "The tabs stay open, and downloads go on. It uses less memory there, but not none. Click its icon next to the clock to open it, or right-click to quit. The tabs also come back after you turn the computer off",
         1 => "Uses no memory while it is closed. The tab in front loads at the start, the others when you click them. Incognito tabs do not come back",
@@ -253,6 +259,7 @@ pub fn settings(b: &mut Build, t: &Theme, v: &Value, restart: bool, up: &Value, 
     let dots = PRESETS.iter().enumerate().map(|(i, x)| Part(K::Dot(i, same(x, &v["theme"])), set("theme", theme(x)), d, d, x.0.into())).collect();
     p.row("Theme presets", "Pick a ready-made colour scheme", dots);
     p.row("Custom colours", "Everything else is derived from these three", p.colors());
+    p.row("Home page", "Move, remove and add icons and texts. On the home page, the Customize button and the right mouse button do the same", vec![p.button("Customize", Act::Send(json!({"c": "home_edit"})))]);
     let wall = p.on("wallpaper");
     let mut l = Vec::new();
     if wall {

@@ -1,4 +1,4 @@
-//! The box for adding or changing a site of the home page.
+//! The box for adding or changing a site or a text of the home page.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -15,6 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::homelook::Words;
 use crate::menu::text_of;
 use crate::native::{x_of, y_of, Theme};
 use crate::paint::{self, hex, style, Rgb, R};
@@ -22,11 +23,18 @@ use crate::pics;
 
 const KINDS: [(&str, &str); 3] = [("auto", "Website logo"), ("text", "Letter or emoji"), ("img", "My picture")];
 const PLACES: [&str; 3] = ["", "example.com", "A"];
+/// The sizes of a text, from one press of the button to the next.
+const SIZES: [u32; 18] = [10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 42, 48, 52, 60, 72, 84, 96, 120];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
     Kind(usize),
     Color,
+    /// of a text: smaller, larger, bold, and the colour of the theme
+    Less,
+    More,
+    Bold,
+    Plain,
     File,
     Cancel,
     Save,
@@ -41,6 +49,8 @@ struct Form {
     i: i64,
     old: Value,
     kind: usize,
+    /// the box is for a text of the page: its name and what it is like
+    words: Option<(String, Words)>,
     color: Rgb,
     /// the picture as a data: address
     img: String,
@@ -84,6 +94,14 @@ fn class() -> windows::core::PCWSTR {
 
 /// `site`: as in home.json, or null for a new one. The answer is `{"c":"home_set","i":..,"site":{..}}`.
 pub fn open(own: HWND, i: i64, site: Value, theme: &Theme, s: f32, send: Rc<dyn Fn(String)>) {
+    open_box(own, i, site, None, theme, s, send)
+}
+/// `id`: which text, "title" or "" (a new one). The answer is `{"c":"home_words","id":..,"words":{..}}`.
+pub fn open_words(own: HWND, id: String, w: Words, theme: &Theme, s: f32, send: Rc<dyn Fn(String)>) {
+    let site = json!({"name": w.text.replace('\n', "\r\n"), "color": w.color});
+    open_box(own, 0, site, Some((id, w)), theme, s, send)
+}
+fn open_box(own: HWND, i: i64, site: Value, words: Option<(String, Words)>, theme: &Theme, s: f32, send: Rc<dyn Fn(String)>) {
     if is_open() {
         return;
     }
@@ -102,18 +120,19 @@ pub fn open(own: HWND, i: i64, site: Value, theme: &Theme, s: f32, send: Rc<dyn 
         let Ok(me) = CreateWindowExW(WS_EX_TOOLWINDOW, class(), w!("Interust"), WS_POPUP | WS_CLIPCHILDREN, x, y, w, h, own, None, ins, None) else { return };
         let font = paint::font(14.0 * s);
         let k = |v: f32| (v * s).round();
-        let boxes = [R::new(k(22.0), k(77.0), k(356.0), k(38.0)), R::new(k(22.0), k(148.0), k(356.0), k(38.0)), R::new(k(70.0), k(266.0), k(100.0), k(38.0))];
+        let lines = words.is_some();
+        let boxes = [R::new(k(22.0), k(77.0), k(356.0), k(if lines { 78.0 } else { 38.0 })), R::new(k(22.0), k(148.0), k(356.0), k(38.0)), R::new(k(70.0), k(266.0), k(100.0), k(38.0))];
         let mut edits = [HWND::default(); 3];
-        for (n, (b, t)) in boxes.iter().zip([st("name"), st("url"), st("text")]).enumerate() {
-            let fh = k(20.0);
-            let e = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), &HSTRING::from(t), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32), (b.x + k(12.0)) as i32, (b.y + (b.h - fh) / 2.0) as i32, (b.w - k(24.0)) as i32, fh as i32, me, None, ins, None).unwrap_or_default();
+        for (n, (b, t)) in boxes.iter().zip([st("name"), st("url"), st("text")]).enumerate().take(if lines { 1 } else { 3 }) {
+            let fh = k(if lines { 62.0 } else { 20.0 });
+            let e = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), &HSTRING::from(t), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(if lines { ES_MULTILINE | ES_AUTOVSCROLL } else { ES_AUTOHSCROLL } as u32), (b.x + k(12.0)) as i32, (b.y + (b.h - fh) / 2.0) as i32, (b.w - k(24.0)) as i32, fh as i32, me, None, ins, None).unwrap_or_default();
             SendMessageW(e, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
-            SendMessageW(e, EM_SETLIMITTEXT, WPARAM([40, 2000, 8][n]), LPARAM(0));
+            SendMessageW(e, EM_SETLIMITTEXT, WPARAM(if lines { 300 } else { [40, 2000, 8][n] }), LPARAM(0));
             let _ = SetWindowSubclass(e, Some(edit), n, 0);
             edits[n] = e;
         }
         let mut f = Form {
-            h: me, own, back: GetFocus(), theme: theme.clone(), s, i, kind, color: hex(&st("color")).unwrap_or(theme.acc), img: st("img"), pic: None, edits, boxes, acts: Vec::new(), hot: None, down: None, err: String::new(), font,
+            h: me, own, back: GetFocus(), theme: theme.clone(), s, i, kind, words, color: hex(&st("color")).unwrap_or(if lines { theme.text } else { theme.acc }), img: st("img"), pic: None, edits, boxes, acts: Vec::new(), hot: None, down: None, err: String::new(), font,
             old: site,
             brush: CreateSolidBrush(paint::colorref(theme.panel2)),
             send,
@@ -148,19 +167,40 @@ pub fn close() {
 fn show_edits() {
     if let Some((e, on, h)) = with(|f| (f.edits[2], f.kind == 1, f.h)) {
         unsafe {
-            let _ = ShowWindow(e, if on { SW_SHOW } else { SW_HIDE });
+            if !e.is_invalid() {
+                let _ = ShowWindow(e, if on { SW_SHOW } else { SW_HIDE });
+            }
             let _ = InvalidateRect(h, None, false);
         }
     }
 }
 
 impl Form {
+    /// How many boxes to type into there are.
+    fn boxes_n(&self) -> usize {
+        match (&self.words, self.kind) {
+            (Some(_), _) => 1,
+            (_, 1) => 3,
+            _ => 2,
+        }
+    }
     fn unpack(&mut self) {
         self.pic = if self.kind == 1 { None } else { pics::data_url(&self.img, (38.0 * self.s).round() as u32) };
     }
     fn arrange(&mut self) {
         let k = |v: f32| (v * self.s).round();
         let mut v = Vec::new();
+        if self.words.is_some() {
+            v.push((Act::Less, R::new(k(22.0), k(186.0), k(34.0), k(34.0))));
+            v.push((Act::More, R::new(k(100.0), k(186.0), k(34.0), k(34.0))));
+            v.push((Act::Bold, R::new(k(144.0), k(186.0), k(64.0), k(34.0))));
+            v.push((Act::Color, R::new(k(218.0), k(186.0), k(42.0), k(34.0))));
+            v.push((Act::Plain, R::new(k(268.0), k(186.0), k(110.0), k(34.0))));
+            v.push((Act::Cancel, R::new(k(218.0), k(342.0), k(80.0), k(36.0))));
+            v.push((Act::Save, R::new(k(306.0), k(342.0), k(72.0), k(36.0))));
+            self.acts = v;
+            return;
+        }
         let mut x = 22.0;
         for (n, w) in [112.0, 122.0, 106.0].into_iter().enumerate() {
             v.push((Act::Kind(n), R::new(k(x), k(218.0), k(w), k(34.0))));
@@ -179,32 +219,51 @@ impl Form {
         let (t, s) = (&self.theme, self.s);
         let k = |v: f32| (v * s).round();
         c.frame(R::new(0.0, 0.0, k(400.0), k(398.0)), 0.0, 1.0, t.line, None);
-        c.text(if self.i < 0 { "Add a site" } else { "Change this site" }, R::new(k(22.0), k(18.0), k(356.0), k(28.0)), style(18.0 * s).semi(), t.text);
-        for (y, l) in [(57.0, "Name"), (128.0, "Address"), (199.0, "Icon")] {
+        let title = match (&self.words, self.i < 0) {
+            (Some((id, _)), _) if id.is_empty() => "Add a text",
+            (Some(_), _) => "Change this text",
+            (None, true) => "Add a site",
+            _ => "Change this site",
+        };
+        c.text(title, R::new(k(22.0), k(18.0), k(356.0), k(28.0)), style(18.0 * s).semi(), t.text);
+        let labels: &[(f32, &str)] = if self.words.is_some() { &[(57.0, "Text (Shift+Enter for a new line)"), (165.0, "Size and colour")] } else { &[(57.0, "Name"), (128.0, "Address"), (199.0, "Icon")] };
+        for &(y, l) in labels {
             c.text(l, R::new(k(22.0), k(y), k(356.0), k(16.0)), style(12.0 * s), t.muted);
         }
         let focus = unsafe { GetFocus() };
-        for (n, b) in self.boxes.iter().enumerate().filter(|(n, _)| *n < 2 || self.kind == 1) {
+        for (n, b) in self.boxes.iter().enumerate().take(self.boxes_n()) {
             c.round(*b, 9.0 * s, t.panel2);
             c.frame(*b, 9.0 * s, 1.0 * s, if self.edits[n] == focus { t.acc } else { t.line }, None);
         }
-        // how it will look
-        let p = R::new(k(22.0), k(266.0), k(38.0), k(38.0));
-        match (&self.pic, self.kind) {
-            (Some(m), 0 | 2) => c.image(m, p.x, p.y, 12.0 * s),
-            _ => {
-                let (name, url, text) = (text_of(self.edits[0]), text_of(self.edits[1]), text_of(self.edits[2]));
-                let l = if self.kind == 1 && !text.trim().is_empty() { text.trim().to_string() } else { [name.trim(), crate::host_of(&url).trim_start_matches("www."), "?"].iter().find_map(|x| x.chars().next()).unwrap_or('?').to_uppercase().collect() };
-                letter(c, p, &l, (self.kind == 1).then_some(self.color), t, s);
+        if let Some((_, w)) = &self.words {
+            c.text(&w.size.to_string(), R::new(k(56.0), k(186.0), k(44.0), k(34.0)), style(14.0 * s).center(), t.text);
+            // how it will look, if it fits
+            let r = R::new(k(22.0), k(232.0), k(356.0), k(78.0));
+            c.round(r, 9.0 * s, t.bg);
+            let st = style((w.size as f32).min(44.0) * s).center().wrap();
+            let st = if w.bold { st.bold() } else { st };
+            let text = text_of(self.edits[0]);
+            let first = text.trim().lines().next().unwrap_or("").chars().take(60).collect::<String>();
+            let mut size = st;
+            while size.size > 12.0 * s && paint::width(&first, size) > r.w - 16.0 * s {
+                size.size -= s;
             }
-        }
-        if self.kind == 0 {
-            c.text("Interust gets the logo from the website.", R::new(k(70.0), k(266.0), k(300.0), k(38.0)), style(12.0 * s), t.muted);
+            size.wrap = false;
+            c.text(&first, r.inset(4.0 * s), size, hex(&w.color).unwrap_or(t.text));
+        } else {
+            self.draw_icon(c);
         }
         for (a, r) in &self.acts {
             let hot = self.hot == Some(*a);
             let (label, on) = match a {
                 Act::Kind(n) => (KINDS[*n].1, self.kind == *n),
+                Act::Less | Act::More => {
+                    c.round(*r, 9.0 * s, t.panel2);
+                    c.icon(if *a == Act::More { "M12 5V19M5 12H19" } else { "M5 12H19" }, R::new(r.x + r.w / 2.0 - 8.0 * s, r.y + r.h / 2.0 - 8.0 * s, 16.0 * s, 16.0 * s), if hot { t.acc } else { t.text }, Some(2.0));
+                    continue;
+                }
+                Act::Bold => ("Bold", self.words.as_ref().is_some_and(|w| w.1.bold)),
+                Act::Plain => ("Theme colour", self.words.as_ref().is_some_and(|w| w.1.color.is_empty())),
                 Act::Color => {
                     c.round(*r, 9.0 * s, self.color);
                     c.frame(*r, 9.0 * s, 1.0 * s, if hot { t.text } else { t.line }, None);
@@ -220,9 +279,25 @@ impl Form {
         }
         c.text(&self.err, R::new(k(22.0), k(314.0), k(356.0), k(18.0)), style(12.0 * s), crate::native::red(t));
     }
+    fn draw_icon(&self, c: &mut paint::Canvas) {
+        let (t, s) = (&self.theme, self.s);
+        let k = |v: f32| (v * s).round();
+        // how it will look
+        let p = R::new(k(22.0), k(266.0), k(38.0), k(38.0));
+        match (&self.pic, self.kind) {
+            (Some(m), 0 | 2) => c.image(m, p.x, p.y, 12.0 * s),
+            _ => {
+                let (name, url, text) = (text_of(self.edits[0]), text_of(self.edits[1]), text_of(self.edits[2]));
+                let l = if self.kind == 1 && !text.trim().is_empty() { text.trim().to_string() } else { [name.trim(), crate::host_of(&url).trim_start_matches("www."), "?"].iter().find_map(|x| x.chars().next()).unwrap_or('?').to_uppercase().collect() };
+                letter(c, p, &l, (self.kind == 1).then_some(self.color), t, s);
+            }
+        }
+        if self.kind == 0 {
+            c.text("Interust gets the logo from the website.", R::new(k(70.0), k(266.0), k(300.0), k(38.0)), style(12.0 * s), t.muted);
+        }
+    }
 }
 
-/// The square with a letter, for sites without a picture.
 /// Windows' own colour box. The colours that are put aside in it stay until Interust ends.
 pub fn ask_color(own: HWND, now: Rgb) -> Option<Rgb> {
     thread_local!(static MINE: RefCell<[COLORREF; 16]> = const { RefCell::new([COLORREF(0x00FF_FFFF); 16]) });
@@ -234,6 +309,7 @@ pub fn ask_color(own: HWND, now: Rgb) -> Option<Rgb> {
     ok.then_some((v as u8, (v >> 8) as u8, (v >> 16) as u8))
 }
 
+/// The square with a letter, for sites without a picture.
 pub fn letter(c: &mut paint::Canvas, p: R, l: &str, color: Option<Rgb>, t: &Theme, s: f32) {
     let b = color.unwrap_or(t.acc);
     let light = 0.299 * b.0 as f32 + 0.587 * b.1 as f32 + 0.114 * b.2 as f32 > 150.0;
@@ -264,8 +340,28 @@ fn act(a: Act) {
         Act::Color => {
             let Some((h, c)) = with(|f| (f.h, f.color)) else { return };
             if let Some(new) = ask_color(h, c) {
-                with(|f| f.color = new);
+                with(|f| {
+                    f.color = new;
+                    if let Some((_, w)) = &mut f.words {
+                        w.color = format!("#{:02x}{:02x}{:02x}", new.0, new.1, new.2);
+                    }
+                });
             }
+            show_edits();
+        }
+        Act::Less | Act::More | Act::Bold | Act::Plain => {
+            with(|f| {
+                let Some((_, w)) = &mut f.words else { return };
+                match a {
+                    Act::Less => w.size = SIZES.iter().rev().find(|x| **x < w.size).copied().unwrap_or(w.size),
+                    Act::More => w.size = SIZES.iter().find(|x| **x > w.size).copied().unwrap_or(w.size),
+                    Act::Bold => w.bold = !w.bold,
+                    _ => {
+                        w.color.clear();
+                        f.color = f.theme.text;
+                    }
+                }
+            });
             show_edits();
         }
         Act::File => {
@@ -296,6 +392,17 @@ fn act(a: Act) {
 }
 
 fn save() {
+    if let Some(Some((id, mut w, e, send))) = with(|f| f.words.clone().map(|(id, w)| (id, w, f.edits[0], f.send.clone()))) {
+        w.text = text_of(e);
+        if w.text.trim().is_empty() {
+            with(|f| f.err = "Write something first.".into());
+            show_edits();
+            let _ = unsafe { SetFocus(e) };
+            return;
+        }
+        close();
+        return send(json!({"c": "home_words", "id": id, "words": w}).to_string());
+    }
     let Some((i, old, kind, color, img, e, send)) = with(|f| (f.i, f.old.clone(), KINDS[f.kind].0, f.color, f.img.clone(), f.edits, f.send.clone())) else { return };
     let (name, url, text) = (text_of(e[0]).trim().to_string(), crate::homepage::address(&text_of(e[1])), text_of(e[2]).trim().to_string());
     let wrong = match &url {
@@ -329,12 +436,14 @@ fn save() {
 
 /// Enter, Esc and Tab; true: done.
 fn keys(k: VIRTUAL_KEY, at: usize) -> bool {
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     match k {
+        VK_RETURN if shift && with(|f| f.words.is_some()) == Some(true) => return false,
         VK_RETURN => save(),
         VK_ESCAPE => close(),
         VK_TAB => {
-            let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-            if let Some((e, n)) = with(|f| (f.edits, if f.kind == 1 { 3 } else { 2 })) {
+            let back = shift;
+            if let Some((e, n)) = with(|f| (f.edits, f.boxes_n())) {
                 let to = e[(at.min(n - 1) + if back { n - 1 } else { 1 }) % n];
                 unsafe {
                     let _ = SetFocus(to);
@@ -350,7 +459,7 @@ fn keys(k: VIRTUAL_KEY, at: usize) -> bool {
 unsafe extern "system" fn edit(h: HWND, m: u32, w: WPARAM, l: LPARAM, id: usize, _: usize) -> LRESULT {
     match m {
         WM_KEYDOWN if keys(VIRTUAL_KEY(w.0 as u16), id) => return LRESULT(0),
-        WM_CHAR if [1, 9, 13, 27].contains(&w.0) => {
+        WM_CHAR if [1, 9, 13, 27].contains(&w.0) && !(w.0 == 13 && GetKeyState(VK_SHIFT.0 as i32) < 0 && with(|f| f.words.is_some()) == Some(true)) => {
             if w.0 == 1 {
                 SendMessageW(h, EM_SETSEL, WPARAM(0), LPARAM(-1));
             }
@@ -361,6 +470,9 @@ unsafe extern "system" fn edit(h: HWND, m: u32, w: WPARAM, l: LPARAM, id: usize,
     let r = DefSubclassProc(h, m, w, l);
     match m {
         WM_SETFOCUS | WM_KILLFOCUS | WM_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO => {
+            if m == WM_CHAR || m == WM_PASTE {
+                with(|f| f.err.clear()); // it is being put right
+            }
             // the frame, and the letter in the preview
             if let Ok(p) = GetParent(h) {
                 let _ = InvalidateRect(p, None, false);
@@ -371,6 +483,9 @@ unsafe extern "system" fn edit(h: HWND, m: u32, w: WPARAM, l: LPARAM, id: usize,
             let _ = InvalidateRect(GetParent(h).unwrap_or_default(), None, false);
         }
         _ => {}
+    }
+    if m == WM_KEYDOWN && w.0 as u16 == VK_RETURN.0 {
+        let _ = InvalidateRect(GetParent(h).unwrap_or_default(), None, false);
     }
     if m == WM_PAINT && GetWindowTextLengthW(h) == 0 && !PLACES[id].is_empty() {
         if let Some((c, f)) = with(|f| (f.theme.muted, f.font)) {
@@ -409,7 +524,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             let hit = with(|f| {
                 f.down = f.acts.iter().find(|a| a.1.has(x, y)).map(|a| a.0);
                 // a click beside the letters of a box is one on the box
-                f.boxes.iter().enumerate().find(|(n, b)| (*n < 2 || f.kind == 1) && b.has(x, y)).map(|(n, _)| f.edits[n])
+                f.boxes.iter().enumerate().take(f.boxes_n()).find(|(_, b)| b.has(x, y)).map(|(n, _)| f.edits[n])
             });
             if let Some(Some(e)) = hit {
                 let _ = SetFocus(e);

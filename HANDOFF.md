@@ -403,7 +403,24 @@ The order agreed with him: 1. History, Bookmarks, Memory, Statistics; 2. Downloa
 - `settings.crx_off`/`crx_seen`: which store extensions are off, as WebView2 last said (`CrxState`), so that the list opens without the engine. Only the very first time it is asked. `crx_want`: what was just switched, shown until the engine says the same (at most 8 s).
 - Switching starts the engine for a moment (`need_engine`), because only the profile knows. `set_enabled` answers whether the profile knows the extension; if not, `CrxMissing` adds the folder again.
 
+## The GitHub page
+- README.md and `.github/images`. `update-page.bat` sends only these two (publish.ps1 `-Page`) and sets the short text, link and topics; the workflow starts, sees no new version and stops.
+- The pictures are of the real program with made-up sites and files.
+
 ## Version 0.24.0: the Rust version is the normal Interust
 - The test project (`interust-rust`, 0.19 to 0.23, never published) became the normal one: name `interust`, data in `%APPDATA%\Interust` and `%LOCALAPPDATA%\Interust\WebView2`, window title, mutex and tray as before, so an update from 0.18.4 keeps everything. The 0.18.4 `wallpaper.small` is deleted; a moving wallpaper is made ready anew at the first start.
 - WHATSNEW: the notes of the test versions are put together under 0.24.0, because the first paragraph is what people see.
 - maker.rs `media`: mfplat.dll and mfreadwrite.dll are looked up when needed. The "N" editions of Windows do not have them, and with ordinary imports Interust would not start there at all. The web engine plays moving wallpapers on them.
+
+## Version 0.25.0: a home page that can be arranged freely, and the default browser
+His words: "can we make the homepage customizable to move the icons and writings to anywhere remove them and add them" and "set the browser in the default apps ... i open an http or any link ... to open the link in interust".
+- `homelook.rs`: what is kept in `home-look.json` (`Look`: `hidden`, `at` = moved parts, `title`, `texts`) and `Place`: an anchor for each direction (-1 left/top, 0 middle, 1 right/bottom) and the distance in pixels at 100 %, so a layout fits every window and screen. A site that was taken out of the row has its `at` in `home.json`.
+- `native_home.rs` (a part of native.rs): `arrange_home` puts everything in its place; items further down in the list lie above, `at()` looks from the end. What was moved away leaves its room, so nothing else jumps. In "Customize" everything has a key (`key_of`: `title`, `search`, `s:<n>`, `t:<id>`, `sites` = the whole row, `panel` = the bar) and is dragged with `take_hold`, `carry` (draws to lines of the others, repaints only strips) and `drop_it`. The search box (an EDIT control) is hidden meanwhile and only painted.
+- Commands: `home_place`, `home_hide`, `home_show`, `home_words`, `home_reset`, `home_undo`, `home_done`, `home_edit` (from Settings, opens "Customize" anywhere). `home_before` keeps up to 15 steps for Undo, only while "Customize" is open.
+- `form.rs` has two kinds now: a site, and a text (`open_words`; Enter saves, Shift+Enter is a new line).
+- No search box on the page: what is typed goes to the address box (`WM_CHAR` in `part_proc`).
+- `paint.rs`: `Canvas::above(r)` puts the text so far on the picture before something is painted over it. `film.rs` takes several parts that lie over the film, only where there is something (`over_areas`).
+- start.html (only for wallpapers that Windows cannot read) shows the same layout but cannot change it. Its Customize says `edit`: `home_own` puts our own page in its place until Done.
+- `opener.rs`: the default browser. `entries()` is what Windows has to know (below HKCU; the setup writes the same, a unit test compares them). Interust writes it itself only when "Make default" in Settings is pressed, so a test copy does not take over from an installed one. Windows lets only the user choose, so the button opens the Windows settings.
+- A link comes as `interust.exe --open "<link>"`. All after `--open` is one link, so it cannot carry other orders. `clean()` lets through http, https and pages of this computer (htm, html, xht, xhtml, pdf, svg; not from the network). If Interust runs already, the link goes over with WM_COPYDATA to a hidden window (`InterustLinks`), is checked there again and opens as a new tab (`on_link`). At a first start for a link the setup page waits for the next time.
+- Not tested here: the real Windows settings page and a real click on a link in another program under Windows. In Wine the registry entries, starting with a link, handing over (also five at once, from the tray, minimized) and the setup were tested.

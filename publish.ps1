@@ -1,4 +1,6 @@
 # Opened by publish.bat. The first time it also makes the project page and the secret key.
+# With -Page (update-page.bat) only README.md and its pictures are sent: no new version, nothing is built.
+param([switch]$Page)
 $ErrorActionPreference = 'Continue'   # the programs below write ordinary messages to the error stream
 $name = 'interust'
 Set-Location -LiteralPath $PSScriptRoot
@@ -11,7 +13,7 @@ function Refresh-Path {
 
 $v = [regex]::Match([IO.File]::ReadAllText("$PSScriptRoot/Cargo.toml"), '(?m)^version = "([0-9.]+)"').Groups[1].Value
 if (-not $v) { Stop-Here 'Cargo.toml has no version number.' }
-if (([IO.File]::ReadAllLines("$PSScriptRoot/WHATSNEW.txt"))[0].Trim() -ne $v) { Stop-Here "WHATSNEW.txt must begin with $v and say what is new." }
+if (-not $Page -and ([IO.File]::ReadAllLines("$PSScriptRoot/WHATSNEW.txt"))[0].Trim() -ne $v) { Stop-Here "WHATSNEW.txt must begin with $v and say what is new." }
 
 # ---- the two programs this needs
 foreach ($p in @(@('git', 'Git.Git', 'Git'), @('gh', 'GitHub.cli', 'GitHub CLI'))) {
@@ -40,8 +42,13 @@ if (-not $login -or -not $id) { Stop-Here 'GitHub could not be reached.' }
 $repo = "$login/$name"
 
 Write-Host ''
-Write-Host "Interust $v will be put on https://github.com/$repo"
-Write-Host 'Everybody can see the code there and download the setup.'
+if ($Page) {
+  Write-Host "The text and the pictures of https://github.com/$repo will be changed."
+  Write-Host 'The program stays as it is. Nobody gets an update from this.'
+} else {
+  Write-Host "Interust $v will be put on https://github.com/$repo"
+  Write-Host 'Everybody can see the code there and download the setup.'
+}
 if (-not (Ask 'Go on?')) { Stop-Here 'Nothing was published.' }
 
 # ---- the project page
@@ -51,6 +58,34 @@ if ($LASTEXITCODE -ne 0) {
   gh repo create $repo --public --description 'A fast web browser for Windows that uses little memory'
   if ($LASTEXITCODE -ne 0) { Stop-Here 'The project page could not be made.' }
 } elseif ($seen -ne 'PUBLIC') { Stop-Here "https://github.com/$repo is private, so nobody could download updates. Make it public in its Settings first." }
+
+if ($Page) {
+  if ($seen -ne 'PUBLIC') { Stop-Here 'There is no project page yet. Open publish.bat first.' }
+  $work = Join-Path ([IO.Path]::GetTempPath()) ('interust-' + [Guid]::NewGuid().ToString('N'))
+  $cred = @('-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', '-c', 'core.autocrlf=false', '-c', 'core.longpaths=true')
+  foreach ($x in 'README.md', '.github/images') { if (-not (Test-Path -LiteralPath "$PSScriptRoot/$x")) { Stop-Here "$x is missing. Unzip the whole project again." } }
+  git @cred clone --quiet --depth 1 --branch main "https://github.com/$repo.git" $work
+  if ($LASTEXITCODE -ne 0) { Stop-Here 'The project could not be fetched from GitHub.' }
+  git -C $work rm -r --quiet --ignore-unmatch .github/images
+  New-Item -ItemType Directory -Force "$work/.github" | Out-Null
+  Copy-Item -LiteralPath "$PSScriptRoot/README.md" -Destination $work -Force
+  Copy-Item -LiteralPath "$PSScriptRoot/.github/images" -Destination "$work/.github" -Recurse -Force
+  git @cred -C $work add -A
+  git -C $work diff --cached --quiet
+  if ($LASTEXITCODE -ne 0) {
+    git @cred -C $work -c "user.name=$login" -c "user.email=$id+$login@users.noreply.github.com" commit --quiet -m 'New project page'
+    if ($LASTEXITCODE -ne 0) { Stop-Here 'The files could not be packed.' }
+    git @cred -C $work push --quiet origin main
+    if ($LASTEXITCODE -ne 0) { Stop-Here 'The files could not be sent to GitHub.' }
+  } else { Write-Host 'The page was already like this.' }
+  # the short text, the link and the words at the right of the page
+  gh repo edit $repo --description 'A web browser for Windows that stays light on memory, written in Rust' --homepage "https://github.com/$repo/releases/latest" --add-topic 'browser,web-browser,windows,rust,webview2,adblock,download-manager' | Out-Null
+  if ($LASTEXITCODE -ne 0) { Write-Host 'The page is changed, but not the short text at its right.' -ForegroundColor Yellow }
+  Write-Host ''
+  Write-Host 'The page is changed.' -ForegroundColor Green
+  Write-Host "Look at it here: https://github.com/$repo"
+  exit 0
+}
 
 $tags = @(gh release list --repo $repo --limit 200 --json tagName --jq '.[].tagName')
 if ($LASTEXITCODE -ne 0) { Stop-Here 'GitHub could not be reached.' }
@@ -82,7 +117,7 @@ if ($LASTEXITCODE -ne 0) { Stop-Here 'The project could not be fetched from GitH
 git -C $work checkout --quiet -B main
 git -C $work rm -r --quiet --ignore-unmatch .
 if (-not (Test-Path -LiteralPath $work)) { New-Item -ItemType Directory $work | Out-Null }
-foreach ($x in 'Cargo.toml', 'Cargo.lock', 'build.rs', 'make-setup.bat', 'check-graphics.bat', 'check-graphics.ps1', 'publish.bat', 'publish.ps1', 'README.md', 'HANDOFF.md', 'WHATSNEW.txt', 'LICENSE', '.gitignore', '.gitattributes', '.github', 'src', 'assets', 'vendor', 'installer') {
+foreach ($x in 'Cargo.toml', 'Cargo.lock', 'build.rs', 'make-setup.bat', 'check-graphics.bat', 'check-graphics.ps1', 'publish.bat', 'publish.ps1', 'update-page.bat', 'README.md', 'HANDOFF.md', 'WHATSNEW.txt', 'LICENSE', '.gitignore', '.gitattributes', '.github', 'src', 'assets', 'vendor', 'installer') {
   if (-not (Test-Path -LiteralPath "$PSScriptRoot/$x")) { Stop-Here "$x is missing. Unzip the whole project again." }
   Copy-Item -LiteralPath "$PSScriptRoot/$x" -Destination $work -Recurse -Force
 }

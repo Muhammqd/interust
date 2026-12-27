@@ -30,6 +30,18 @@ impl R {
     pub fn has(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
+    /// Do the two lie over each other somewhere?
+    pub fn meets(&self, o: R) -> bool {
+        self.x < o.right() && o.x < self.right() && self.y < o.bottom() && o.y < self.bottom()
+    }
+    /// The smallest one around both.
+    pub fn join(&self, o: R) -> R {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        R::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
+    }
+    pub fn moved(&self, dx: f32, dy: f32) -> R {
+        R::new(self.x + dx, self.y + dy, self.w, self.h)
+    }
     pub fn inset(&self, d: f32) -> R {
         R::new(self.x + d, self.y + d, self.w - 2.0 * d, self.h - 2.0 * d)
     }
@@ -263,8 +275,6 @@ pub struct Canvas {
     old: HGDIOBJ,
     bits: *mut u8,
     late: Vec<Late>,
-    /// something is still to be put here, over any text
-    pub cover: Option<R>,
 }
 
 impl Canvas {
@@ -285,7 +295,7 @@ impl Canvas {
                 return None;
             };
             let old = SelectObject(dc, bmp);
-            let mut c = Canvas { area, dc, bmp, old, bits: bits as *mut u8, late: Vec::new(), cover: None };
+            let mut c = Canvas { area, dc, bmp, old, bits: bits as *mut u8, late: Vec::new() };
             c.map().fill(col(back, 1.0));
             Some(c)
         }
@@ -414,22 +424,32 @@ impl Canvas {
             self.map().fill_path(&path, &q, FillRule::Winding, t, None);
         }
     }
-    /// Text is put on last, above all shapes.
-    pub fn text(&mut self, s: &str, b: R, st: Style, c: Rgb) {
-        if self.cover.is_some_and(|k| k.x < b.right() && b.x < k.right() && k.y < b.bottom() && b.y < k.bottom()) {
-            return;
+    /// Something is about to be painted here: text that is already here has to end up below it.
+    pub fn above(&mut self, r: R) {
+        if self.late.iter().any(|Late::Text(_, b, ..)| b.meets(r)) && self.words() {
+            // Windows leaves the fourth byte empty, the shapes need it
+            let (w, h) = self.size();
+            unsafe {
+                let _ = GdiFlush();
+                for p in std::slice::from_raw_parts_mut(self.bits, (w * h * 4) as usize).chunks_exact_mut(4) {
+                    p[3] = 255;
+                }
+            }
         }
+    }
+    /// Text is put on last, above all shapes (but see `above`).
+    pub fn text(&mut self, s: &str, b: R, st: Style, c: Rgb) {
         if !s.is_empty() && b.w > 0.0 && self.sees(R::new(b.x - 4.0, b.y - 4.0, b.w + 8.0, b.h + 8.0)) {
             self.late.push(Late::Text(s.to_string(), b, st, c));
         }
     }
-    /// To the window.
-    pub fn show(mut self, to: HDC) {
+    /// Puts the text that has come together on the picture.
+    fn words(&mut self) -> bool {
         let (w, h) = self.size();
         let (w, h) = (w as i32, h as i32);
         let (left, top) = (self.area.left, self.area.top);
         let late = std::mem::take(&mut self.late);
-        let done = !late.is_empty()
+        !late.is_empty()
             && DW.with(|d| {
                 let Some(d) = d else { return false };
                 let r = || -> Result<()> {
@@ -440,7 +460,7 @@ impl Canvas {
                                 b.Resize(w as u32, h as u32)?;
                                 b
                             }
-                            None => d.f.GetGdiInterop()?.CreateBitmapRenderTarget(to, w as u32, h as u32)?,
+                            None => d.f.GetGdiInterop()?.CreateBitmapRenderTarget(self.dc, w as u32, h as u32)?,
                         };
                         brt.SetPixelsPerDip(1.0)?;
                         let dc = brt.GetMemoryDC();
@@ -450,20 +470,24 @@ impl Canvas {
                         for Late::Text(s, b, st, color) in &late {
                             let Ok(l) = d.layout(s, *st, b.w, b.h) else { continue };
                             let pen: IDWriteTextRenderer = Pen { to: brt.clone(), params: params.clone(), f2: f2.clone(), color: *color }.into();
-                            let _ = l.Draw(None, &pen, b.x - left as f32, b.y - top as f32);
+                            // (at whole points, or a part that is painted anew could have its letters one point beside)
+                            let _ = l.Draw(None, &pen, b.x.round() - left as f32, b.y.round() - top as f32);
                         }
-                        let r = BitBlt(to, left, top, w, h, dc, 0, 0, SRCCOPY);
+                        let r = BitBlt(self.dc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
                         let _ = brt.Resize(8, 8);
                         *d.to.borrow_mut() = Some(brt);
                         r
                     }
                 };
                 r().is_ok()
-            });
-        if !done {
-            unsafe {
-                let _ = BitBlt(to, left, top, w, h, self.dc, 0, 0, SRCCOPY);
-            }
+            })
+    }
+    /// To the window.
+    pub fn show(mut self, to: HDC) {
+        self.words();
+        let (w, h) = self.size();
+        unsafe {
+            let _ = BitBlt(to, self.area.left, self.area.top, w as i32, h as i32, self.dc, 0, 0, SRCCOPY);
         }
     }
 }

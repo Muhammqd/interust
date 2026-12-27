@@ -1,3 +1,9 @@
+0.25.0
+- Make the home page your own: press Customize, then drag the name, the search box, the sites and the buttons to wherever you want them. Take away what you do not need, and bring it back later.
+- Write your own texts on the home page, in any size and colour, and change the name at the top.
+- Undo and Reset in Customize, so nothing can go wrong. The right mouse button on the home page has all of it, too.
+- Interust can be your default browser: Settings, Default browser. Links in other programs then open here, as a new tab.
+
 0.24.0
 - The toolbar, the home page and all screens of Interust are part of the program itself now and no longer web pages. With no website open, Interust needs much less memory.
 - When you go back to the home page or close the last website, its memory is given back after a few seconds.

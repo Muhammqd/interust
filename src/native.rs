@@ -20,9 +20,13 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::form;
+use crate::homelook::{self, Place};
 use crate::menu;
-use crate::paint::{self, hex, mix, style, Canvas, Rgb, R};
+use crate::paint::{self, hex, mix, style, Canvas, Rgb, Style, R};
 use crate::pics;
+
+#[path = "native_home.rs"]
+mod home;
 
 const SHIELD: &str = "M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z";
 const TRANSLATE: &str = "M12.87 15.07l-2.54-2.51.03-.03C12.07 10.62 13.31 8.41 14.07 6H17V4h-7V2H8v2H1v2h11.17C11.5 7.92 10.44 9.75 9 11.35 8.07 10.32 7.3 9.19 6.69 8h-2c.73 1.63 1.73 3.17 2.98 4.56l-5.09 5.02L4 19l5-5 3.11 3.11.76-2.04zM18.5 10h-2L12 22h2l1.12-3h4.75L21 22h2l-4.5-12zm-2.62 7l1.62-4.33L19.12 17h-3.24z";
@@ -130,6 +134,21 @@ enum What {
     WallSet,
     WallDel,
     Search,
+    /// the name at the top, and what the user has written: only "Customize" takes hold of them
+    Title,
+    Words(u32),
+    /// the x of these and of the other parts
+    Rx(String),
+    /// takes hold of all sites that are in the row
+    MoveAll,
+    /// the bar with the buttons of "Customize"
+    Panel,
+    AddSite,
+    AddText,
+    BringBack,
+    Undo,
+    Reset,
+    Done,
     Card(usize),
     CardBtn(usize, String),
     More,
@@ -167,6 +186,8 @@ struct GroupV {
     n: usize,
 }
 struct Site {
+    /// None: in the row
+    at: Option<Place>,
     name: String,
     url: String,
     pic: Option<Pixmap>,
@@ -205,6 +226,22 @@ enum Do {
     DragWindow,
     /// the box for a site of the home page; -1: a new one
     Form(i64),
+    /// the box for a text of the home page, "title" or "" (a new one, which comes to this place)
+    Words(String, Option<Place>),
+}
+
+/// Something on the home page that is being dragged.
+struct Drag {
+    what: What,
+    /// where it was, and where it was taken hold of
+    r: R,
+    from: (f32, f32),
+    now: (f32, f32),
+    moved: bool,
+    /// where it is now
+    at: R,
+    /// lines that show what it is in line with
+    lines: Vec<R>,
 }
 
 struct Native {
@@ -251,8 +288,18 @@ struct Native {
     home_h: f32,
     /// "Customize" is on
     editing: bool,
-    /// a site being dragged: which, where it was taken hold of, where the mouse is, and whether it has moved
-    drag: Option<(usize, (f32, f32), (f32, f32), bool)>,
+    drag: Option<Drag>,
+    /// where everything is, as far as the user has changed it
+    own: homelook::Look,
+    /// the row of sites: which (None: "Add site"), and where
+    grid: Vec<(Option<usize>, R)>,
+    /// the note of an incognito tab
+    incog_r: Option<R>,
+    /// where the user has put the bar of "Customize"
+    bar_at: Option<(f32, f32)>,
+    undo: bool,
+    /// how many times "Customize" was opened
+    edit_no: u64,
     /// what went wrong with a wallpaper
     home_err: String,
     /// how far a new one is
@@ -348,7 +395,7 @@ pub fn start(me: isize, send: impl Fn(String) + 'static) {
                 mem: 0, items: Default::default(), hot: None, down: None, scroll: 0.0, scroll_max: 0.0, front: (0.0, 0.0),
                 vol_open: false, vol_drag: false, vol_at: Instant::now(), pop: None, upd: None, upd_later: String::new(), fs_note: String::new(),
                 cards: Vec::new(), cards_n: 0, power: None, sites: Vec::new(), sites_raw: Value::Null, wall: None, wall_fit: None, film: None, dim: 0.3,
-                home_scroll: 0.0, home_h: 0.0, editing: false, drag: None, home_err: String::new(), home_note: String::new(), font: HFONT::default(), font_q: HFONT::default(), brush: HBRUSH::default(), brush_q: HBRUSH::default(),
+                home_scroll: 0.0, home_h: 0.0, editing: false, drag: None, own: Default::default(), grid: Vec::new(), incog_r: None, bar_at: None, undo: false, edit_no: 0, home_err: String::new(), home_note: String::new(), font: HFONT::default(), font_q: HFONT::default(), brush: HBRUSH::default(), brush_q: HBRUSH::default(),
                 leave: None, was: HWND::default(), unk: 0,
             })
         });
@@ -394,6 +441,20 @@ fn run(todo: Vec<Do>) {
                 let Some((me, t, s, send, site)) = with(|n| (n.me, n.t.clone(), n.look.scale, n.send.clone(), usize::try_from(i).map_or(Value::Null, |i| n.sites_raw[i].clone()))) else { continue };
                 if i < 0 || !site.is_null() {
                     form::open(me, i, site, &t, s, send);
+                }
+            }
+            Do::Words(id, at) => {
+                hide_tip();
+                let got = with(|n| {
+                    let w = match id.as_str() {
+                        "" => Some(homelook::Words { size: 20, at, ..Default::default() }),
+                        "title" => Some(n.own.title.clone().unwrap_or_else(homelook::Words::name)),
+                        _ => n.own.texts.iter().find(|t| t.id.to_string() == id).cloned(),
+                    };
+                    w.map(|w| (n.me, n.t.clone(), n.look.scale, n.send.clone(), w))
+                });
+                if let Some(Some((me, t, s, send, w))) = got {
+                    form::open_words(me, id, w, &t, s, send);
                 }
             }
             Do::DragWindow => unsafe {
@@ -506,9 +567,22 @@ pub fn focus_url() {
         }
     }
 }
-/// The keyboard to the search box of the home page.
+/// Is "Customize" open? Its number, so that two times can be told apart.
+pub fn editing() -> Option<u64> {
+    with(|n| (n.editing && n.look.home).then_some(n.edit_no)).flatten()
+}
+/// Opens "Customize" on the home page that is on the screen.
+pub fn customize() {
+    if with(|n| n.look.home && !n.editing) == Some(true) {
+        run(with(|n| n.set_edit(true)).unwrap_or_default());
+    }
+}
+pub fn add_site() {
+    run(vec![Do::Form(-1)]);
+}
+/// The keyboard to the search box of the home page, if there is one.
 pub fn focus_home() {
-    if let Some(h) = with(|n| n.q) {
+    if let Some(h) = with(|n| n.home_focus()) {
         unsafe {
             let _ = SetFocus(h);
         }
@@ -672,6 +746,10 @@ impl Native {
                     self.sites_pics();
                 }
             }
+            "home_look" => {
+                self.own = homelook::Look::parse(&v["look"].to_string()).unwrap_or_default();
+                self.undo = v["undo"] == true;
+            }
             "home_err" => self.home_err = v.as_str().unwrap_or("").into(),
             "home_note" => self.home_note = v.as_str().unwrap_or("").into(),
             "ask" => {
@@ -699,7 +777,7 @@ impl Native {
                 "dl" => {
                     let _ = InvalidateRect(self.shelf, None, false);
                 }
-                "sites" | "home_err" | "home_note" => {
+                "sites" | "home_look" | "home_err" | "home_note" => {
                     let _ = InvalidateRect(self.home, None, false);
                 }
                 _ => {
@@ -798,6 +876,8 @@ impl Native {
 
     fn leave_edit(&mut self) {
         self.editing = false;
+        self.undo = false;
+        self.bar_at = None;
         self.drag = None;
         self.home_err.clear();
     }
@@ -825,6 +905,7 @@ impl Native {
                 let own = v["kind"] == "text";
                 let name = if name.is_empty() { host(&url) } else { name };
                 Site {
+                    at: serde_json::from_value::<Place>(v["at"].clone()).ok().and_then(Place::clean),
                     pic: if own { None } else { pics::data_url(&s("img"), z) },
                     letter: if own && !text.is_empty() { text } else { name.chars().next().map_or("?".into(), |c| c.to_uppercase().collect()) },
                     color: if own { hex(&s("color")) } else { None },
@@ -1115,80 +1196,6 @@ impl Native {
         }
     }
 
-    /// Where the lines of the home page begin: heading, note, search, sites, button.
-    fn arrange_home(&mut self) {
-        let mut v = Vec::new();
-        let s = self.look.scale;
-        let (w, h) = (self.look.w as f32, (self.look.h - top(&self.look) - bottom(&self.look)) as f32);
-        if !self.look.home {
-            self.items[1] = v;
-            return;
-        }
-        let per = (((760.0f32.min(w / s - 48.0)) + 14.0) / (92.0 + 14.0)).floor().max(1.0) as usize;
-        let n = self.sites.len() + (self.sites.len() < crate::homepage::MAX_SITES) as usize;
-        let rows = n.div_ceil(per);
-        let (h1, note) = (69.0, if self.f.incog { 42.0 + 16.0 } else { 0.0 });
-        let tiles = rows as f32 * 94.0 + rows.saturating_sub(1) as f32 * 14.0;
-        // while it is changed: what to do, the buttons for the wallpaper, and what went wrong
-        let err = if self.editing && !self.home_err.is_empty() { 30.0 } else { 0.0 };
-        let more = if self.editing { 28.0 + 16.0 + 33.0 + 18.0 + err } else { 0.0 };
-        let all = 24.0 + h1 + note + 26.0 + 54.0 + 32.0 + tiles + 18.0 + more + 33.0 + 24.0;
-        self.home_h = all * s;
-        self.home_scroll = self.home_scroll.clamp(0.0, (self.home_h - h).max(0.0));
-        let mut y = ((h - all * s) / 2.0).max(0.0) - self.home_scroll + 24.0 * s + (h1 + note + 26.0) * s;
-        let qw = (600.0 * s).min(w - 48.0 * s);
-        v.push(Item { r: R::new((w - qw) / 2.0, y, qw, 54.0 * s), what: What::Search, cmd: Value::Null, tip: String::new(), mid: Value::Null, ctx: Vec::new() });
-        y += (54.0 + 32.0) * s;
-        for i in 0..n {
-            let (row, colm) = (i / per, i % per);
-            let in_row = if row + 1 == rows { n - row * per } else { per };
-            let rw = in_row as f32 * 92.0 + (in_row - 1) as f32 * 14.0;
-            let r = R::new((w - rw * s) / 2.0 + colm as f32 * 106.0 * s, y + row as f32 * 108.0 * s, 92.0 * s, 94.0 * s);
-            if self.editing && i < self.sites.len() {
-                // (before the site, on which it lies)
-                v.push(Item { r: R::new(r.right() - 14.0 * s, r.y - 8.0 * s, 22.0 * s, 22.0 * s), what: What::Rm(i), cmd: json!({"c": "home_del", "i": i}), tip: "Remove".into(), mid: Value::Null, ctx: Vec::new() });
-                v.push(Item { r, what: What::Site(i), cmd: Value::Null, tip: String::new(), mid: Value::Null, ctx: Vec::new() });
-                continue;
-            }
-            match self.sites.get(i) {
-                Some(t) => v.push(Item {
-                    r,
-                    what: What::Site(i),
-                    cmd: json!({"c": "nav", "q": t.url}),
-                    tip: t.url.clone(),
-                    mid: json!({"c": "open_behind", "url": t.url}),
-                    ctx: vec![
-                        json!(["Open in new tab", {"c": "open_tab", "url": t.url, "incog": self.f.incog}]),
-                        json!(["Open in incognito tab", {"c": "open_tab", "url": t.url, "incog": true}]),
-                        json!("-"),
-                        json!(["Copy address", {"c": "copy", "text": t.url}]),
-                        json!(["Change\u{2026}", {"form": i}]),
-                        json!(["Remove from home page", {"c": "home_del", "i": i}]),
-                    ],
-                }),
-                None => v.push(Item { r, what: What::Add, cmd: Value::Null, tip: String::new(), mid: Value::Null, ctx: Vec::new() }),
-            }
-        }
-        y += (tiles + 18.0) * s;
-        if self.editing {
-            y += (28.0 + 16.0) * s;
-            let mut b = vec![(What::WallSet, if self.f.wallpaper { "Change wallpaper" } else { "Choose wallpaper" }, "wall_choose")];
-            if self.f.wallpaper {
-                b.push((What::WallDel, "Remove wallpaper", "wallpaper"));
-            }
-            let ws: Vec<f32> = b.iter().map(|b| paint::width(b.1, style(13.0 * s)) + 28.0 * s).collect();
-            let mut x = (w - ws.iter().sum::<f32>() - (ws.len() - 1) as f32 * 8.0 * s) / 2.0;
-            for ((what, _, c), bw) in b.into_iter().zip(ws) {
-                v.push(Item { r: R::new(x, y, bw, 33.0 * s), what, cmd: json!({"c": c}), tip: String::new(), mid: Value::Null, ctx: Vec::new() });
-                x += bw + 8.0 * s;
-            }
-            y += (33.0 + 18.0 + err) * s;
-        }
-        let cw = paint::width(if self.editing { "Done" } else { "Customize" }, style(13.0 * s)) + 28.0 * s;
-        v.push(Item { r: R::new((w - cw) / 2.0, y, cw, 33.0 * s), what: What::Cust, cmd: Value::Null, tip: String::new(), mid: Value::Null, ctx: Vec::new() });
-        self.items[1] = v;
-    }
-
     fn arrange_shelf(&mut self) {
         let mut v = Vec::new();
         let s = self.look.scale;
@@ -1249,7 +1256,7 @@ impl Native {
             let h = (px * 1.36 * s).ceil();
             R::new(r.x + pad * s, r.y + ((r.h - h) / 2.0).floor(), r.w - 2.0 * pad * s, h)
         };
-        vec![(self.url, u.map_or(R::default(), |r| fit(r, 14.0, 18.0)), u.is_some()), (self.q, q.map_or(R::default(), |r| fit(r, 17.0, 26.0)), q.is_some())]
+        vec![(self.url, u.map_or(R::default(), |r| fit(r, 14.0, 18.0)), u.is_some()), (self.q, q.map_or(R::default(), |r| fit(r, 17.0, 26.0)), q.is_some() && !self.editing)]
     }
     fn edits_do(&self) -> Vec<Do> {
         for (h, r, on) in self.edits() {
@@ -1273,11 +1280,11 @@ impl Native {
     // -------------------------------------------------------------- the mouse
 
     fn at(&self, p: Part, x: f32, y: f32) -> Option<usize> {
+        if p == Part::Home {
+            // the uppermost; words are only in the way while they can be moved
+            return self.items[1].iter().rposition(|i| i.r.has(x, y) && (self.editing || !matches!(i.what, What::Title | What::Words(_))));
+        }
         self.items[p as usize].iter().position(|i| i.r.has(x, y))
-    }
-
-    fn site_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.items[1].iter().find_map(|i| if let What::Site(n) = i.what { i.r.has(x, y).then_some(n) } else { None })
     }
 
     fn hover(&mut self, p: Part, x: f32, y: f32) {
@@ -1336,6 +1343,12 @@ impl Native {
         }
         let Some(i) = self.at(p, x, y) else { return Vec::new() };
         let what = self.items[p as usize][i].what.clone();
+        if p == Part::Home && self.editing && self.key_of(&what).is_some() {
+            unsafe { SetCapture(self.home) };
+            self.take_hold(i, x, y);
+            self.down = Some((p, what));
+            return Vec::new();
+        }
         match what {
             What::Drag if twice => return vec![Do::Send(json!({"c": "win", "a": "max"}))],
             What::Drag => return vec![Do::DragWindow],
@@ -1347,10 +1360,6 @@ impl Native {
                 return self.slide(x, true);
             }
             _ => {}
-        }
-        if let (What::Site(n), true) = (&what, self.editing) {
-            unsafe { SetCapture(self.home) };
-            self.drag = Some((*n, (x, y), (x, y), false));
         }
         self.down = Some((p, what.clone()));
         self.repaint(p, &what);
@@ -1387,16 +1396,13 @@ impl Native {
             return vec![Do::Send(json!({"c": "vol", "v": self.f.vol}))];
         }
         let d = self.down.take();
-        if let Some((from, _, _, moved)) = self.drag.take() {
+        if let Some(held) = self.drag.take() {
             unsafe {
                 let _ = ReleaseCapture();
                 let _ = InvalidateRect(self.home, None, false);
             }
-            if moved {
-                return match self.site_at(x, y) {
-                    Some(to) if to != from => vec![Do::Send(json!({"c": "home_move", "from": from, "to": to}))],
-                    _ => Vec::new(),
-                };
+            if held.moved {
+                return self.drop_it(held, x, y);
             }
         }
         if let Some((p, w)) = &d {
@@ -1453,18 +1459,20 @@ impl Native {
             }
             What::PopOpen | What::PopAlways => self.pop = None,
             What::Site(n) if self.editing => return vec![Do::Form(n as i64)],
-            What::Add => return vec![Do::Form(-1)],
-            What::Cust => {
-                let on = !self.editing;
-                self.leave_edit();
-                self.editing = on;
-                self.hot = None;
-                self.arrange();
+            What::Add | What::AddSite => return vec![Do::Form(-1)],
+            What::Title => return vec![Do::Words("title".into(), None)],
+            What::Words(id) => return vec![Do::Words(id.to_string(), None)],
+            What::AddText => return vec![Do::Words(String::new(), Some(self.free_place()))],
+            What::BringBack => {
+                let names = [("title", "Name"), ("search", "Search box"), ("add", "Add site"), ("custom", "Customize")];
+                let items = names.iter().filter(|n| !self.own.shows(n.0)).map(|n| json!([n.1, {"c": "home_show", "what": n.0}])).collect();
+                let mut pt = POINT { x: r.x as i32, y: (r.bottom() + self.sc(6.0)) as i32 };
                 unsafe {
-                    let _ = InvalidateRect(self.home, None, false);
+                    let _ = ClientToScreen(self.home, &mut pt);
                 }
-                return self.edits_do();
+                return vec![Do::Menu(items, None, pt, self.home)];
             }
+            What::Cust | What::Done => return self.set_edit(!self.editing),
             What::Site(_) if down(VK_CONTROL) => {
                 let mid = it.mid.clone();
                 return vec![Do::Send(mid)];
@@ -1726,202 +1734,6 @@ impl Native {
         c.text(&tab.title, R::new(x, r.y, e - x, r.h), st, if tab.asleep { mix(fore, t.bg, 0.45) } else { fore });
     }
 
-    /// Tells the player how large the home page is.
-    fn film_look(&self) {
-        if let Some(f) = self.film.as_ref().filter(|_| self.look.home) {
-            f.look(self.look.w.max(1) as usize, (self.look.h - top(&self.look) - bottom(&self.look)).max(1) as usize, self.dim, self.t.bg);
-        }
-    }
-    /// The part of the home page where something lies over the wallpaper.
-    fn over_area(&self) -> RECT {
-        let s = self.look.scale;
-        let (w, h) = (self.look.w, self.look.h - top(&self.look) - bottom(&self.look));
-        let mut a = R::new(w as f32 / 2.0 - 280.0 * s, h as f32, 560.0 * s, 0.0);
-        if self.drag.is_some_and(|d| d.3) {
-            return RECT { left: 0, top: 0, right: w, bottom: h };
-        }
-        if let Some(n) = self.note_at() {
-            a = R::new(a.x.min(n.x), n.y, a.right().max(n.right()) - a.x.min(n.x), n.h);
-        }
-        for i in &self.items[1] {
-            let (x, y) = (a.x.min(i.r.x), a.y.min(i.r.y - 170.0 * s * (i.what == What::Search) as u8 as f32));
-            a = R::new(x, y, a.right().max(i.r.right()) - x, a.bottom().max(i.r.bottom()) - y);
-        }
-        let a = R::new(a.x - 6.0 * s, a.y - 6.0 * s, a.w + 12.0 * s, a.h + 12.0 * s).rect();
-        RECT { left: a.left.clamp(0, w), top: a.top.clamp(0, h), right: a.right.clamp(0, w), bottom: a.bottom.clamp(0, h) }
-    }
-    /// What lies over the film has changed.
-    fn film_over(&self) {
-        if let Some(f) = &self.film {
-            if let Some(o) = paint::over(self.over_area(), |c| self.draw_home_top(c)) {
-                f.over(o);
-            }
-        }
-    }
-
-    fn draw_home(&mut self, c: &mut Canvas) {
-        let (w, h) = (self.look.w as f32, (self.look.h - top(&self.look) - bottom(&self.look)) as f32);
-        if let Some(raw) = self.wall.as_ref() {
-            let (pw, ph) = (w.max(1.0) as u32, h.max(1.0) as u32);
-            if self.wall_fit.as_ref().map(|p| (p.width(), p.height())) != Some((pw, ph)) {
-                let mut p = paint::picture(&raw.rgba, raw.w, raw.h, pw, ph, true);
-                if let Some(p) = &mut p {
-                    // a veil of the theme's background, so that the text is easy to read
-                    let (k, b) = ((self.dim * 256.0) as u32, [self.t.bg.2 as u32, self.t.bg.1 as u32, self.t.bg.0 as u32]);
-                    for px in p.data_mut().chunks_exact_mut(4) {
-                        for (v, b) in px.iter_mut().zip(b) {
-                            *v = ((*v as u32 * (256 - k) + b * k) >> 8) as u8;
-                        }
-                        px[3] = 255;
-                    }
-                }
-                self.wall_fit = p;
-            }
-        }
-        let t = &self.t;
-        match &self.wall_fit {
-            Some(p) if self.wall.is_some() => c.image(p, 0.0, 0.0, 0.0),
-            _ => {
-                let lights = [(w, h, w * 0.42, h * 0.62, turn(t.acc, -45.0), 0.34), (0.0, 0.0, w * 0.52, h * 0.34, t.acc, 0.22), (0.0, h * 0.3, w * 0.34, h * 0.95, t.acc, 0.34)];
-                c.lights(t.bg, &lights);
-            }
-        }
-        self.draw_home_top(c);
-    }
-
-    fn draw_home_top(&self, c: &mut Canvas) {
-        let (t, s) = (&self.t, self.look.scale);
-        let w = self.look.w as f32;
-        let walled = self.wall.is_some() || self.film.is_some();
-        let Some(q) = self.items[1].iter().find(|i| i.what == What::Search).map(|i| i.r) else { return };
-        let mut y = q.y - 26.0 * s;
-        if self.f.incog {
-            let st = style(14.0 * s).center().wrap();
-            let r = R::new((w - 520.0 * s) / 2.0, y - 42.0 * s, 520.0 * s, 42.0 * s);
-            if walled {
-                c.round4(R::new(r.x - 14.0 * s, r.y - 6.0 * s, r.w + 28.0 * s, r.h + 12.0 * s), [14.0 * s; 4], t.panel, 0.85);
-            }
-            c.text("You are in an incognito tab. Pages you visit here are not saved to history, and their cookies are discarded when the last incognito tab closes.", r, st, if walled { t.text } else { t.muted });
-            y -= 58.0 * s;
-        }
-        let st = style(52.0 * s).bold().space(-1.0 * s);
-        let (a, b) = (paint::width("Inte", st), paint::width("rust", st));
-        let hr = R::new((w - a - b) / 2.0, y - 69.0 * s, a + 4.0 * s, 69.0 * s);
-        if walled {
-            c.glow(w / 2.0, hr.y + hr.h / 2.0, (a + b) * 0.8, hr.h * 0.85, t.bg, 0.28);
-        }
-        c.text("Inte", hr, st, t.text);
-        c.text("rust", R::new(hr.x + a, hr.y, b + 4.0 * s, hr.h), st, t.acc);
-
-        let on = unsafe { GetFocus() } == self.q;
-        c.round(q, 27.0 * s, if on { t.panel } else { t.panel2 });
-        if on {
-            c.frame(q, 27.0 * s, 1.0 * s, t.acc, None);
-        }
-        let held = self.drag.filter(|d| d.3);
-        let over = held.and_then(|(n, from, now, _)| self.items[1].iter().find(|i| i.what == What::Site(n)).map(|i| (n, R::new(i.r.x + now.0 - from.0, i.r.y + now.1 - from.1, i.r.w, i.r.h))));
-        c.cover = over.map(|o| o.1);
-        for i in &self.items[1] {
-            let hot = self.is_hot(Part::Home, &i.what);
-            let mut r = i.r;
-            if !c.sees(R::new(r.x, r.y - 4.0 * s, r.w, r.h + 4.0 * s)) {
-                continue;
-            }
-            // the round buttons with words
-            let button = |c: &mut Canvas, l: &str, on: bool| {
-                if on {
-                    c.round(r, 14.0 * s, t.acc);
-                } else if hot || walled || self.editing {
-                    c.round(r, 14.0 * s, t.panel2);
-                }
-                let f = if on { t.acct } else if hot && self.editing { t.acc } else if hot || walled || self.editing { t.text } else { t.muted };
-                c.text(l, r, style(13.0 * s).center(), f);
-            };
-            match &i.what {
-                What::Site(n) => {
-                    let gone = held.is_some_and(|d| d.0 == *n);
-                    if hot && !self.editing {
-                        r.y -= 3.0 * s;
-                    }
-                    let to = held.is_some_and(|d| d.0 != *n && r.has(d.2 .0, d.2 .1));
-                    if gone {
-                        c.frame(r, 16.0 * s, 1.0 * s, t.muted, Some(3.0 * s));
-                    } else {
-                        self.draw_site(c, *n, r, hot || to || self.editing, self.editing && !to);
-                    }
-                }
-                What::Add => {
-                    if hot {
-                        r.y -= 3.0 * s;
-                    }
-                    c.round(r, 16.0 * s, t.panel);
-                    c.frame(r, 16.0 * s, 1.0 * s, if hot { t.acc } else { t.line }, None);
-                    let p = R::new(r.x + (r.w - 38.0 * s) / 2.0, r.y + 15.0 * s, 38.0 * s, 38.0 * s);
-                    c.frame(p, 12.0 * s, 1.0 * s, t.muted, Some(3.0 * s));
-                    c.icon(PLUS, p.inset(10.0 * s), t.muted, Some(2.0));
-                    c.text("Add site", R::new(r.x + 7.0 * s, p.bottom() + 7.0 * s, r.w - 14.0 * s, 18.0 * s), style(12.0 * s).center(), t.muted);
-                }
-                What::WallSet => button(c, if self.f.wallpaper { "Change wallpaper" } else { "Choose wallpaper" }, false),
-                What::WallDel => button(c, "Remove wallpaper", false),
-                What::Cust => button(c, if self.editing { "Done" } else { "Customize" }, self.editing),
-                _ => {}
-            }
-        }
-        if self.editing {
-            for i in self.items[1].iter().filter(|i| matches!(i.what, What::Rm(n) if held.is_none_or(|d| d.0 != n))) {
-                let hot = self.is_hot(Part::Home, &i.what);
-                c.round(i.r, 11.0 * s, if hot { (0xea, 0x43, 0x35) } else { (0xd9, 0x30, 0x25) });
-                c.icon(CROSS, i.r.inset(4.0 * s), (255, 255, 255), Some(2.4));
-            }
-            let words = |c: &mut Canvas, l: &str, y: f32, f: Rgb| {
-                let tw = paint::width(l, style(12.0 * s)) + 28.0 * s;
-                let r = R::new((w - tw) / 2.0, y, tw, 28.0 * s);
-                if walled {
-                    c.round4(r, [14.0 * s; 4], t.panel, 0.9);
-                }
-                c.text(l, r, style(12.0 * s).center(), f);
-            };
-            if let Some(b) = self.items[1].iter().find(|i| i.what == What::WallSet) {
-                words(c, "Click a site to change it. Drag to reorder.", b.r.y - 44.0 * s, if walled { t.text } else { t.muted });
-                if !self.home_err.is_empty() {
-                    words(c, &self.home_err, b.r.bottom() + 12.0 * s, red(t));
-                }
-            }
-        }
-        if let Some(r) = self.note_at() {
-            c.round4(r, [14.0 * s; 4], t.panel, 0.9);
-            c.text(&self.home_note, r, style(12.0 * s).center(), t.muted);
-        }
-        c.cover = None;
-        if let Some((n, r)) = over {
-            self.draw_site(c, n, r, true, false);
-        }
-    }
-
-    fn draw_site(&self, c: &mut Canvas, n: usize, r: R, on: bool, dash: bool) {
-        let (t, s) = (&self.t, self.look.scale);
-        let Some(x) = self.sites.get(n) else { return };
-        c.round(r, 16.0 * s, t.panel);
-        c.frame(r, 16.0 * s, 1.0 * s, if on { t.acc } else { t.line }, dash.then_some(3.0 * s));
-        let p = R::new(r.x + (r.w - 38.0 * s) / 2.0, r.y + 15.0 * s, 38.0 * s, 38.0 * s);
-        match &x.pic {
-            Some(m) => c.image(m, p.x.round(), p.y.round(), 12.0 * s),
-            None => form::letter(c, p, &x.letter, x.color, t, s),
-        }
-        c.text(&x.name, R::new(r.x + 7.0 * s, p.bottom() + 7.0 * s, r.w - 14.0 * s, 18.0 * s), style(12.0 * s).center(), t.muted);
-    }
-
-    /// Where the note at the bottom of the home page is, if there is one.
-    fn note_at(&self) -> Option<R> {
-        if self.home_note.is_empty() {
-            return None;
-        }
-        let s = self.look.scale;
-        let tw = paint::width(&self.home_note, style(12.0 * s)) + 28.0 * s;
-        let h = (self.look.h - top(&self.look) - bottom(&self.look)) as f32;
-        Some(R::new((self.look.w as f32 - tw) / 2.0, h - 18.0 * s - 28.0 * s, tw, 28.0 * s))
-    }
-
     fn draw_shelf(&self, c: &mut Canvas) {
         let (t, s) = (&self.t, self.look.scale);
         let w = self.look.w as f32;
@@ -2162,14 +1974,21 @@ pub fn key(k: VIRTUAL_KEY) -> bool {
     if k == VK_ESCAPE {
         // out of "Customize"
         let left = with(|n| {
-            let on = n.look.home && n.editing && !n.f.menu;
-            if on {
-                n.leave_edit();
+            if !n.look.home || !n.editing || n.f.menu {
+                return None;
             }
-            on
+            if n.drag.take().is_some_and(|d| d.moved) {
+                // only what is in the hand goes back
+                n.down = None;
+                unsafe {
+                    let _ = InvalidateRect(n.home, None, false);
+                }
+                return Some(Vec::new());
+            }
+            Some(n.set_edit(false))
         });
-        if left == Some(true) {
-            refresh();
+        if let Some(Some(todo)) = left {
+            run(todo);
             return true;
         }
         let cmd = with(|n| if n.f.menu { json!({"c": "menu_close"}) } else if !n.f.panel.is_empty() { json!({"c": "panel", "name": n.f.panel}) } else { Value::Null });
@@ -2195,6 +2014,15 @@ fn edit_cmd(m: &str) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(m) else { return false };
     if let Some(i) = v["form"].as_i64() {
         run(vec![Do::Form(i)]);
+        return true;
+    }
+    if v["custom"] == true {
+        customize();
+        return true;
+    }
+    if let Some(id) = v["words"].as_str() {
+        let at = v["x"].as_f64().zip(v["y"].as_f64()).and_then(|(x, y)| with(|n| n.place_here(x as f32, y as f32)));
+        run(vec![Do::Words(id.into(), at)]);
         return true;
     }
     let Some(what) = v["edit"].as_str() else { return false };
@@ -2533,10 +2361,8 @@ unsafe extern "system" fn part_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 if n.vol_drag {
                     return n.slide(x, false);
                 }
-                if let Some(d) = n.drag.as_mut().filter(|_| p == Part::Home) {
-                    d.2 = (x, y);
-                    d.3 |= (x - d.1 .0).abs() + (y - d.1 .1).abs() > 5.0 * n.look.scale;
-                    let _ = InvalidateRect(h, None, false);
+                if n.drag.is_some() && p == Part::Home {
+                    n.carry(x, y);
                     return Vec::new();
                 }
                 if n.leave != Some(p) {
@@ -2551,7 +2377,7 @@ unsafe extern "system" fn part_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            // taken away in the middle of dragging a site
+            // taken away in the middle of dragging something
             if with(|n| n.drag.take().is_some()) == Some(true) {
                 let _ = InvalidateRect(h, None, false);
             }
@@ -2582,7 +2408,7 @@ unsafe extern "system" fn part_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let items = with(|n| n.at(p, x, y).map(|i| n.items[p as usize][i].ctx.clone())).flatten().unwrap_or_default();
+            let items = with(|n| if p == Part::Home { n.home_ctx(x, y) } else { n.at(p, x, y).map(|i| n.items[p as usize][i].ctx.clone()).unwrap_or_default() }).unwrap_or_default();
             if !items.is_empty() {
                 let mut pt = POINT { x: x as i32, y: y as i32 };
                 let _ = ClientToScreen(h, &mut pt);
@@ -2674,10 +2500,19 @@ unsafe extern "system" fn part_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             DefWindowProcW(h, m, w, l)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN if key(VIRTUAL_KEY(w.0 as u16)) => LRESULT(0),
+        // no search box on the page: what is typed goes to the one at the top
+        WM_CHAR if p == Part::Home && w.0 >= 32 && w.0 != 127 && with(|n| n.editing) == Some(false) => {
+            focus_url();
+            if let Some(u) = with(|n| n.url) {
+                SendMessageW(u, WM_CHAR, w, l);
+            }
+            LRESULT(0)
+        }
         WM_SETCURSOR => {
             let hand = with(|n| matches!(&n.hot, Some((q, a)) if *q == p && !matches!(a, What::Drag | What::Tab(_) | What::Card(_) | What::Url | What::Search | What::Min | What::Max | What::Close)));
+            let hold = with(|n| p == Part::Home && n.editing && (n.drag.is_some() || n.hot.as_ref().is_some_and(|h| n.key_of(&h.1).is_some())));
             if x_of(l) as u32 == HTCLIENT {
-                let _ = SetCursor(LoadCursorW(None, if hand == Some(true) { IDC_HAND } else { IDC_ARROW }).unwrap_or_default());
+                let _ = SetCursor(LoadCursorW(None, if hold == Some(true) { IDC_SIZEALL } else if hand == Some(true) { IDC_HAND } else { IDC_ARROW }).unwrap_or_default());
                 return LRESULT(1);
             }
             DefWindowProcW(h, m, w, l)

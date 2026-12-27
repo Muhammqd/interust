@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::homelook::Place;
+
 pub const MAX_SITES: usize = 24;
 /// All pictures are placed in the page's HTML, which WebView2 limits to 2 MB.
 const MAX_IMG: usize = 30_000;
@@ -20,6 +22,9 @@ pub struct Site {
     pub color: String,
     /// data: URL
     pub img: String,
+    /// where the user has put it; None: in the row with the others
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<Place>,
 }
 
 pub fn defaults() -> Vec<Site> {
@@ -57,6 +62,7 @@ fn clean(mut s: Site) -> Option<Site> {
     if !["auto", "text", "img"].contains(&s.kind.as_str()) || (s.kind == "img" && s.img.is_empty()) {
         s.kind = "auto".into();
     }
+    s.at = s.at.and_then(Place::clean);
     Some(s)
 }
 
@@ -70,8 +76,6 @@ pub fn is_wallpaper(s: &str) -> bool {
 pub const PIECE: u64 = 3_000_000;
 pub const MOVE_MAX: u64 = 40 << 20;
 
-/// The size of the pieces in which a chosen file comes in.
-pub const PIECE_IN: u64 = 393_216;
 /// The player asks for the video in parts; it gets at most this much at once.
 const PART: u64 = 1 << 20;
 /// Home pages read the wallpaper at http://interust-wall.localhost/<secret>/still and /move.

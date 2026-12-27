@@ -45,7 +45,8 @@ mod win {
 
     /// True when no other Interust runs for this user. Otherwise that one shows its window.
     /// `wait`: the other one is just closing (a restart).
-    pub fn only_one(wait: bool) -> bool {
+    /// `link`: what the other one is to open.
+    pub fn only_one(wait: bool, link: Option<&str>) -> bool {
         for i in 0.. {
             unsafe {
                 let Ok(m) = CreateMutexW(None, false, w!("Local\\InterustBrowser")) else { return true };
@@ -53,6 +54,14 @@ mod win {
                     return true; // held until the program ends
                 }
                 let _ = windows::Win32::Foundation::CloseHandle(m);
+                // (it may just be starting, or just ending: then this one takes its place)
+                if let Some(l) = link.filter(|_| i < 100) {
+                    if crate::opener::hand_over(l) {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
                 if !wait || i >= 150 {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
                     let _ = PostMessageW(HWND_BROADCAST, wake(), WPARAM(0), LPARAM(0));
@@ -149,7 +158,7 @@ mod win {
 }
 
 #[cfg(not(windows))]
-pub fn only_one(_: bool) -> bool {
+pub fn only_one(_: bool, _: Option<&str>) -> bool {
     true
 }
 #[cfg(not(windows))]

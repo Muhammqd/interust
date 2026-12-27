@@ -23,13 +23,14 @@ The number in the toolbar always shows how much memory Interust uses. You can se
 - **Downloads fast.** Big files come in several parts at once, and go on after a lost connection or a restart.
 - **Translates pages** into 16 languages, among them Arabic and Kurdish.
 - **Makes quiet videos louder** with a volume boost.
+- **Can be your default browser.** Links in other programs then open in Interust. The button for it is in Settings.
 - **Keeps your tabs.** Group them, let them stay open next to the clock, or have them back at the next start.
 
 <p align="center"><img src=".github/images/downloads.webp" alt="The list of downloads"></p>
 
 ## Make it yours
 
-Pick a theme or your own three colours, choose the sites on the home page, and put a picture or a moving wallpaper behind it.
+Pick a theme or your own three colours, and put a picture or a moving wallpaper behind the home page. Press *Customize* there to drag everything to where you want it, take away what you do not need, and add your own sites and texts.
 
 <p align="center"><img src=".github/images/themes.webp" alt="The home page in four themes"></p>
 

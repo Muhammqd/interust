@@ -25,15 +25,8 @@ body.film{background:none}
 #wnote{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);padding:6px 14px;border-radius:14px;font-size:12px;color:var(--muted);background:color-mix(in srgb,var(--panel) 85%,transparent);pointer-events:none}
 #wnote:empty{display:none}
 body.wall h1{text-shadow:0 1px 14px color-mix(in srgb,var(--bg) 75%,transparent)}
-body.wall .note,body.wall #tip{color:var(--text);background:color-mix(in srgb,var(--panel) 85%,transparent);padding:6px 14px;border-radius:14px}
-body.wall #tip{margin:-10px 0 0}
-.wb{display:none;gap:8px;margin-top:-10px;flex-wrap:wrap;justify-content:center}
-.edit .wb{display:flex}
-.wb button,body.wall #cust{border:0;border-radius:14px;padding:8px 14px;background:var(--panel2);color:var(--text);font-size:13px;cursor:pointer}
-.edit.wall #cust{background:var(--acc);color:var(--acct)}
-.wb button:hover{color:var(--acc)}
-#werr{color:#f28b82;font-size:12px}
-#werr:empty{display:none}
+body.wall .note{color:var(--text);background:color-mix(in srgb,var(--panel) 85%,transparent);padding:6px 14px;border-radius:14px}
+body.wall #cust{border:0;border-radius:14px;padding:8px 14px;background:var(--panel2);color:var(--text);font-size:13px;cursor:pointer}
 main{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:26px;padding:24px}
 h1{margin:0;font-size:52px;font-weight:700;letter-spacing:-1px}
 h1 span{color:var(--acc)}
@@ -42,6 +35,10 @@ h1 span{color:var(--acc)}
  padding:0 26px;font-size:17px;outline:none;transition:border-color .15s,background .15s}
 #q::placeholder{color:var(--muted)}
 #q:focus{border-color:var(--acc);background:var(--panel)}
+[hidden]{display:none!important}
+#free .site,.words{position:fixed}
+.words{margin:0;text-align:center;white-space:pre-wrap;overflow-wrap:anywhere;max-width:min(1000px,calc(100vw - 16px))}
+body.wall .words{text-shadow:0 1px 14px color-mix(in srgb,var(--bg) 75%,transparent)}
 #links{display:flex;gap:14px;flex-wrap:wrap;justify-content:center;margin-top:6px;max-width:760px}
 .site{position:relative;display:flex;flex-direction:column;align-items:center;gap:8px;width:92px;padding:14px 6px;border-radius:16px;font:inherit;
  background:var(--panel);border:1px solid var(--line);color:var(--muted);font-size:12px;text-decoration:none;cursor:pointer;transition:transform .12s,border-color .12s}
@@ -51,46 +48,16 @@ h1 span{color:var(--acc)}
 .pic.im{background:none}
 .pic img{width:100%;height:100%;object-fit:contain;pointer-events:none}
 .add .pic{background:none;border:1px dashed var(--muted);color:var(--muted);font-size:22px;font-weight:400}
-.edit .site:not(.add){border-style:dashed;border-color:var(--acc);cursor:grab}
-.site.drag{opacity:.35}
-.rm{display:none;position:absolute;top:-8px;right:-8px;width:22px;height:22px;border:0;border-radius:50%;background:#d93025;color:#fff;font-size:14px;line-height:1;cursor:pointer}
-.edit .rm{display:block}
 #cust{border:0;background:none;color:var(--muted);font-size:13px;padding:8px 14px;border-radius:14px;cursor:pointer;margin-top:-8px}
 #cust:hover{background:var(--panel2);color:var(--text)}
-.edit #cust{background:var(--acc);color:var(--acct)}
-#tip{display:none;color:var(--muted);font-size:12px;margin:-14px 0 0}
-.edit #tip{display:block}
-dialog{width:400px;max-width:92vw;border:1px solid var(--line);border-radius:16px;background:var(--panel);color:var(--text);padding:22px}
-dialog::backdrop{background:#0009}
-dialog h2{margin:0 0 14px;font-size:18px}
-dialog label{display:block;font-size:12px;color:var(--muted);margin:12px 0 5px}
-dialog input[type=text],dialog select{width:100%;height:38px;border:1px solid var(--line);border-radius:9px;background:var(--panel2);color:var(--text);padding:0 12px;font-size:14px;outline:none}
-dialog input:focus{border-color:var(--acc)}
-#irow{display:flex;gap:10px;align-items:center;margin-top:10px}
-#irow input[type=color]{width:42px;height:38px;border:0;background:none;padding:0;cursor:pointer}
-#irow [hidden]{display:none}
-#err{color:#f28b82;font-size:12px;min-height:16px;margin-top:10px}
-.bt{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}
-.bt button,#file{border:0;border-radius:9px;height:36px;padding:0 16px;background:var(--panel2);color:var(--text);font-size:13px;cursor:pointer}
-#save{background:var(--acc)!important;color:var(--acct)!important;font-weight:600}
 </style></head><body><div id="wallm"></div><div id="wnote"></div><main>
 <h1>Inte<span>rust</span></h1>
 __NOTE__
 <input id="q" placeholder="Search the web or enter an address" autofocus spellcheck="false">
 <div id="links"></div>
-<div id="tip">Click a site to change it. Drag to reorder.</div>
-<div class="wb"><button id="wset">Choose wallpaper</button><button id="wdel">Remove wallpaper</button></div>
-<div id="werr"></div>
 <button id="cust">Customize</button>
 </main>
-<dialog id="dlg"><h2 id="dt"></h2>
- <label for="fn">Name</label><input type="text" id="fn" maxlength="40" spellcheck="false">
- <label for="fu">Address</label><input type="text" id="fu" placeholder="example.com" spellcheck="false">
- <label for="fk">Icon</label><select id="fk"><option value="auto">Website logo</option><option value="text">Letter or emoji</option><option value="img">My picture</option></select>
- <div id="irow"><span class="pic" id="prev"></span><input type="text" id="ft" maxlength="8" placeholder="A or &#127918;"><input type="color" id="fc" title="Colour"><button id="file">Choose picture</button></div>
- <div id="err"></div>
- <div class="bt"><button id="cancel">Cancel</button><button id="save">Save</button></div>
-</dialog>
+<div id="free"></div>
 <script>
 const q=document.getElementById('q');
 q.addEventListener('keydown',function(e){
@@ -101,11 +68,10 @@ q.addEventListener('keydown',function(e){
   else location.href='__SEARCH__'+encodeURIComponent(v);
 });
 /* ---- sites ---- */
-let S=__HOME__,edit=false,cur=-1,pic='',from=-1;
-const MAX=24,$=i=>document.getElementById(i),A=getComputedStyle(document.documentElement).getPropertyValue('--acc').trim();
+let S=__HOME__,L=__LOOK__;
+const MAX=24,$=i=>document.getElementById(i);
 /* the browser takes orders for the home page only with this word, which no website knows */
 function say(m){window.ipc.postMessage('home:__WORD__:'+m)}
-function send(){say(JSON.stringify(S));draw()}
 function host(u){try{return new URL(u).hostname.replace(/^www\./,'')}catch(e){return ''}}
 function paint(e,s){
   e.textContent='';e.className='pic';e.style.background=e.style.color='';
@@ -114,97 +80,40 @@ function paint(e,s){
   if(s.kind==='text'&&s.color){e.style.background=s.color;
     const n=parseInt(s.color.slice(1),16);e.style.color=(.299*(n>>16)+.587*(n>>8&255)+.114*(n&255))>150?'#111':'#fff'}
 }
+function wear(e,w){e.textContent=w.text;e.style.fontSize=w.size+'px';e.style.fontWeight=w.bold?700:400;e.style.color=w.color||''}
+/* the same page as native_home.rs draws; it is changed there */
 function draw(){
-  document.body.classList.toggle('edit',edit);$('cust').textContent=edit?'Done':'Customize';
-  const box=$('links');box.textContent='';
-  S.forEach((s,i)=>{
-    const a=document.createElement('a'),p=document.createElement('span'),n=document.createElement('span'),x=document.createElement('button');
-    a.className='site';a.href=s.url;a.title=s.url;a.draggable=edit;paint(p,s);n.className='nm';n.textContent=s.name||host(s.url);
-    x.className='rm';x.textContent='\u00d7';x.title='Remove';
-    x.onclick=e=>{e.preventDefault();e.stopPropagation();S.splice(i,1);send()};
-    a.onclick=e=>{if(edit){e.preventDefault();open(i)}};
-    a.ondragstart=e=>{from=i;e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',s.url);a.classList.add('drag')};
-    a.ondragend=()=>{from=-1;a.classList.remove('drag')};
-    a.ondragover=e=>{if(from>=0)e.preventDefault()};
-    a.ondrop=e=>{e.preventDefault();if(from<0||from===i)return;S.splice(i,0,S.splice(from,1)[0]);from=-1;send()};
-    a.append(p,n,x);box.append(a);
-  });
-  if(S.length<MAX){const b=document.createElement('button');b.className='site add';b.innerHTML='<span class="pic">+</span><span class="nm">Add site</span>';b.onclick=()=>open(-1);box.append(b)}
+  const box=$('links'),free=$('free'),h=document.querySelector('h1'),shown=k=>!(L.hidden||[]).includes(k),at=L.at||{};
+  box.textContent=free.textContent='';
+  const put=(e,p)=>{e._at=p;(p?free:box).append(e)};
+  S.forEach(s=>{
+    const a=document.createElement('a'),p=document.createElement('span'),n=document.createElement('span');
+    a.className='site';a.href=s.url;a.title=s.url;a.draggable=false;paint(p,s);n.className='nm';n.textContent=s.name||host(s.url);
+    a.append(p,n);put(a,s.at)});
+  if(S.length<MAX&&shown('add')){const b=document.createElement('button');b.className='site add';b.innerHTML='<span class="pic">+</span><span class="nm">Add site</span>';b.onclick=()=>say('add');put(b,at.add)}
+  box.hidden=!box.firstChild&&!S.length&&!shown('add');box.style.minHeight=box.firstChild?'':'94px';
+  (L.texts||[]).forEach(w=>{const e=document.createElement('p');e.className='words';wear(e,w);e._at=w.at||{ax:0,ay:0,x:0,y:0};free.append(e)});
+  if(L.title){wear(h,L.title);h.style.letterSpacing='0'}else{h.removeAttribute('style');h.innerHTML='Inte<span>rust</span>'}
+  h.hidden=!shown('title');q.hidden=!shown('search');$('cust').hidden=!shown('custom');
+  place();
 }
-/* the browser sends the list again when a logo arrives or another tab changes it */
+/* homelook.rs, Place::spot */
+function spot(p,w,h){const f=(a,v,z,n)=>Math.max(4,Math.min(n-z-4,a<0?v:a>0?n-v-z:n/2+v-z/2));return [f(p.ax,p.x,w,innerWidth),f(p.ay,p.y,h,innerHeight)]}
+function place(){
+  const at=L.at||{};
+  for(const [k,e] of [['title',document.querySelector('h1')],['search',q],['sites',$('links')],['custom',$('cust')]]){
+    e.style.transform='';if(!at[k]||e.hidden)continue;
+    /* its own room stays, so that nothing else moves */
+    const r=e.getBoundingClientRect(),[x,y]=spot(at[k],r.width,r.height);e.style.transform='translate('+(x-r.left)+'px,'+(y-r.top-scrollY)+'px)'}
+  for(const e of $('free').children){const [x,y]=spot(e._at,e.offsetWidth,e.offsetHeight);e.style.left=x+'px';e.style.top=y+'px'}
+}
+addEventListener('resize',place);
+/* the browser sends all of it again when a logo arrives or another tab changes something */
 window.__rbTheme=c=>{document.documentElement.style.cssText=c};
-window.__rbHome=l=>{S=l;if(from<0)draw()};
-function form(){return{name:$('fn').value.trim(),url:$('fu').value.trim(),kind:$('fk').value,text:$('ft').value.trim(),color:$('fc').value,img:pic}}
-function preview(){const f=form();$('ft').hidden=$('fc').hidden=f.kind!=='text';$('file').hidden=f.kind!=='img';paint($('prev'),f)}
-function open(i){
-  cur=i;const s=S[i]||{name:'',url:'',kind:'auto',text:'',color:'',img:''};
-  $('dt').textContent=i<0?'Add a site':'Change this site';
-  $('fn').value=s.name;$('fu').value=s.url;$('fk').value=s.kind;$('ft').value=s.text;$('fc').value=s.color||(/^#[0-9a-f]{6}$/i.test(A)?A:'#8ab4f8');
-  pic=s.img;$('err').textContent='';preview();$('dlg').showModal();
-}
-$('fk').onchange=()=>{const s=S[cur];pic=s&&s.kind===$('fk').value?s.img:'';preview()};
-['fn','fu','ft','fc'].forEach(i=>$(i).oninput=preview);
-$('cust').onclick=()=>{edit=!edit;$('werr').textContent='';draw();if(!edit)say('done')};
-$('cancel').onclick=()=>$('dlg').close();
-$('file').onclick=()=>{
-  const f=document.createElement('input');f.type='file';f.accept='image/*';
-  f.onchange=()=>{const im=new Image(),u=URL.createObjectURL(f.files[0]);
-    im.onerror=()=>{$('err').textContent='That file is not a picture this browser can open.'};
-    im.onload=()=>{ /* cut to a square and shrink */
-      const m=Math.min(im.width,im.height)||96;let z=96,d;
-      do{const c=document.createElement('canvas');c.width=c.height=z;c.getContext('2d').drawImage(im,(im.width-m)/2,(im.height-m)/2,m,m,0,0,z,z);d=c.toDataURL('image/webp',.9);z-=16}while(d.length>29000&&z>30);
-      pic=d;URL.revokeObjectURL(u);$('err').textContent='';preview()};
-    im.src=u};
-  f.click()};
-$('save').onclick=()=>{
-  const f=form();let u=f.url;if(u&&!/^[a-z][a-z0-9+.-]*:\/\//i.test(u))u='https://'+u;
-  try{u=new URL(u);if(!/^https?:$/.test(u.protocol)||/\s/.test(f.url)||!(/[.:]/.test(u.hostname)||u.hostname==='localhost'))throw 0}catch(e){$('err').textContent='Enter a website address, such as example.com.';return}
-  if(f.kind==='img'&&!pic){$('err').textContent='Choose a picture first.';return}
-  const old=S[cur];f.url=u.href;
-  if(f.kind==='auto'&&!(old&&old.kind==='auto'&&old.url===f.url))f.img=''; /* get the logo again */
-  if(!f.name)f.name=host(f.url);
-  if(cur<0)S.push(f);else S[cur]=f;
-  $('dlg').close();send()};
-$('dlg').onkeydown=e=>{if(e.key==='Enter'&&e.target.type==='text'){e.preventDefault();$('save').click()}};
+window.__rbHome=(l,k)=>{S=l;if(k)L=k;draw()};
+$('cust').onclick=()=>say('edit');
 draw();
 /* ---- wallpaper ---- */
-/* a wallpaper from the computer. Pictures are made no larger than the screen needs. Videos and moving
-   pictures stay as they are and go over in pieces, with one still picture of them. */
-function wallFile(done,fail,part,note){
-  const f=document.createElement('input');f.type='file';f.accept='image/*,video/mp4,video/webm';
-  f.onchange=async()=>{const file=f.files[0];if(!file)return;const u=URL.createObjectURL(file);let el;
-    try{
-      const t=new TextDecoder('latin1').decode(await file.slice(0,4096).arrayBuffer());
-      const kind=t.slice(4,8)==='ftyp'&&!/^(avi|hei|hev|mif|msf)/.test(t.slice(8,12))?'video/mp4':t.startsWith('\x1aE\xdf\xa3')?'video/webm'
-        :t.startsWith('GIF8')?'image/gif':t.startsWith('RIFF')&&t.slice(8,12)==='WEBP'&&t.includes('ANIM')?'image/webp':'';
-      const film=kind.startsWith('video'),most=film?40:15;
-      if(kind&&file.size>most*1048576)throw most===40?'That video is too large. Choose one of at most 40 MB; a short loop of 10 to 20 seconds is best.':'That moving picture is too large. Choose one of at most 15 MB, or the same as an MP4 video.';
-      const bad=film||/^video/.test(file.type)?'That video cannot be played here. MP4 (H.264) and WebM work.':'That file is not a picture this browser can open.';
-      el=document.createElement(film?'video':'img');
-      const wait=(e,ms)=>new Promise((ok,no)=>{el.addEventListener(e,ok,{once:true});el.addEventListener('error',()=>no(bad),{once:true});setTimeout(()=>no(bad),ms)});
-      if(film){el.muted=true;el.preload='auto';el.src=u;await wait('loadeddata',15000);
-        if(!el.videoWidth)throw bad;
-        const s=wait('seeked',8000);el.currentTime=Math.min(.5,(el.duration||1)/2);await s}
-      else{el.src=u;await wait('load',30000)}
-      const w=el.videoWidth||el.naturalWidth,h=el.videoHeight||el.naturalHeight,d=window.devicePixelRatio||1;
-      if(!w||!h)throw bad;
-      if(kind&&w*h>2560*1440)throw 'That one is '+w+' x '+h+', which would slow the computer down. Choose one of at most 2560 x 1440.';
-      const z=Math.min(1,Math.max(screen.width*d/w,screen.height*d/h),Math.sqrt(2560*1600/(w*h)));
-      const c=document.createElement('canvas');c.width=Math.max(1,Math.round(w*z));c.height=Math.max(1,Math.round(h*z));
-      const x=c.getContext('2d');x.imageSmoothingQuality='high';
-      /* (a bitmap can be thrown away at once; a drawn <img> stays unpacked in memory for a while) */
-      let bm=null;if(!film)try{bm=await createImageBitmap(file,{resizeWidth:c.width,resizeHeight:c.height,resizeQuality:'high'})}catch(e){}
-      x.drawImage(bm||el,0,0,c.width,c.height);if(bm)bm.close();
-      let q=.85,o;do{o=c.toDataURL('image/webp',q);q-=.15}while(o.length>2800000&&q>.2);
-      c.width=c.height=0;
-      if(o.length>3000000)throw 'That picture is too large.';
-      if(kind)await cut(file,part,p=>note('Saving\u2026 '+p+'%'));
-      note('');done(o,kind,file.size)
-    }catch(e){fail(typeof e==='string'?e:'That file could not be used.')}
-    if(el)el.removeAttribute('src');URL.revokeObjectURL(u)};
-  f.click()}
-async function cut(file,part,tell){for(let n=0,at=0;at<file.size;n++,at+=393216){tell(Math.round(100*at/file.size));
-  part(n,await new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.slice(r.result.indexOf(',')+1));r.onerror=()=>no('The file could not be read.');r.readAsDataURL(file.slice(at,at+393216))}))}}
 let mk=null,mv=null,mel=null,pieces=[],old=false,busy=false,focus=true,bye=0,soon=0,murl='',turn=0;
 /* still: where the picture is, '' for none (left out: no change); dim: how much of the theme's colour
    lies over it, in %; move: where the video is */
@@ -217,14 +126,7 @@ window.__rbWall=async o=>{
     if(n===turn&&!o.still.startsWith('data:'))say('wall!');return}
   if(n!==turn)return;
   B.style.setProperty('--pic',o.still?'url("'+o.still+'")':'none');B.classList.toggle('wall',!!o.still);
-  $('wdel').hidden=!o.still;$('wset').textContent=o.still?'Change wallpaper':'Choose wallpaper';if(!o.still)mv=null;play()};
-/* opened to change something: afterwards the browser shows its own home page again */
-let once=false;
-window.__rbEdit=i=>{if(i==null){edit=true;draw()}else{once=true;open(i)}};
-$('dlg').addEventListener('close',()=>{if(once&&!edit)say('done')});
-$('wdel').hidden=true;
-$('wset').onclick=()=>wallFile((d,kind,size)=>{$('werr').textContent='';say(kind?'wallm='+kind+'|'+size+'|'+d:'wall='+d)},m=>{$('werr').textContent=m},(n,b)=>say('wallp'+n+':'+b),m=>{$('wset').textContent=m||'Change wallpaper'});
-$('wdel').onclick=()=>say('wall=');
+  if(!o.still)mv=null;play()};
 /* A moving wallpaper. The player reads it from the disk in small parts, so the file is never in memory as
    a whole. It plays only while this page is on the screen and Interust is the program in front, and it
    is let go soon after the page is hidden. */
@@ -281,7 +183,7 @@ function make(o,rate=1){
     if(me.n<Math.max(1,me.want*.6))throw 0;
     $('wnote').textContent='';
     /* this page ends then, so not in the middle of something */
-    while($('q').value||edit||$('dlg').open||document.hidden){await new Promise(k=>setTimeout(k,700));if(mk!==me)return}
+    while($('q').value||document.hidden){await new Promise(k=>setTimeout(k,700));if(mk!==me)return}
     say('filmd='+mv.id+'|'+o.key+'|'+me.n+'|'+Math.max(20,Math.round(me.secs*1000)))};
   const no=()=>{if(mk!==me)return;giveUp();if(!mel||!mel.play){stopFilm();film(mv.src)}};
   if(mv.k==='image/gif')return gifFilm(me,camera,done,no,rate).catch(no);
