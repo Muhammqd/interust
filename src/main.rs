@@ -4,15 +4,18 @@
 mod bridge;
 mod chrome_ext;
 mod dlhelper;
+mod dlwatch;
 mod engine;
 #[cfg(windows)]
 mod film;
+mod fillbox;
 mod form;
 mod frame;
 mod maker;
 mod front;
 mod homelook;
 mod homepage;
+mod import;
 mod lists;
 #[cfg(windows)]
 mod menu;
@@ -25,6 +28,9 @@ mod pics;
 #[cfg(windows)]
 mod links;
 mod opener;
+mod owner;
+mod passwords;
+mod signin;
 mod screens;
 mod settings;
 mod popups;
@@ -125,6 +131,8 @@ struct Settings {
     cookies: u8,
     clear_cookies_on_exit: bool,
     block_popups: bool,
+    /// offer to save passwords, and fill them in
+    pw_on: bool,
     auto_update: bool,
     /// Microsoft SmartScreen: warnings about fake and harmful sites and downloads
     safe_sites: bool,
@@ -202,6 +210,7 @@ impl Default for Settings {
             cookies: 0,
             clear_cookies_on_exit: false,
             block_popups: true,
+            pw_on: true,
             auto_update: true,
             safe_sites: true,
             wallpaper: false,
@@ -250,7 +259,28 @@ struct HistoryItem {
 struct Bookmark {
     url: String,
     title: String,
+    /// "School / Biology"; empty: in none
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    folder: String,
 }
+/// The screen "Import from another browser".
+#[derive(Default)]
+struct Import {
+    found: Vec<import::Source>,
+    /// not wanted: bookmarks, history
+    no: [bool; 2],
+    /// which one is being read
+    busy: Option<usize>,
+    said: String,
+    err: String,
+    /// what has come in, for "Undo"
+    marks: HashSet<String>,
+    pages: HashSet<(String, u64)>,
+}
+/// So many pages are remembered; then the oldest 500 go.
+const HISTORY: usize = 5000;
+/// So many lines of the history and the bookmarks are shown at once.
+const LINES: usize = 500;
 #[derive(Serialize, Clone)]
 struct Download {
     id: u64,
@@ -948,6 +978,12 @@ enum UserEvent {
     Tray(tray::Act),
     /// a link from another program
     Link(String),
+    /// what another browser had
+    Imported(Result<import::Got, String>),
+    /// about signing in, from a page: its address, what, and more
+    Pw(u64, String, String, passwords::Secret),
+    /// is it the owner of the computer?
+    PwOwner(owner::Answer),
     /// open the next tab of the last time
     Restore,
     Ui(String),
@@ -1144,6 +1180,11 @@ struct Browser {
     fullscreen: bool,
     history: Vec<HistoryItem>,
     bookmarks: Vec<Bookmark>,
+    import: Import,
+    signin: signin::SignIn,
+    /// what is searched for in the history or the bookmarks, and which folders are open
+    find: String,
+    folds: HashSet<String>,
     downloads: Vec<Download>,
     /// downloads shown in the bar at the bottom, newest first
     shelf: Vec<u64>,
@@ -1151,6 +1192,8 @@ struct Browser {
     engine: engine::Engine,
     /// offers the helper is trying: its download -> (WebView2's download, address, page)
     offers: HashMap<u64, (u64, String, String)>,
+    /// downloads that the web engine finished before the helper; only their second file is to go
+    unwanted: HashSet<u64>,
     /// the download waiting for a new link
     refresh: Option<u64>,
     dl_pushed: Instant,
@@ -1267,11 +1310,16 @@ impl Browser {
             fullscreen: false,
             history: load_json("history.json"),
             bookmarks: load_json("bookmarks.json"),
+            import: Import::default(),
+            signin: signin::SignIn::new(&data_dir()),
+            find: String::new(),
+            folds: HashSet::new(),
             downloads: Vec::new(),
             shelf: Vec::new(),
             shelf_open: false,
             engine: engine::Engine::default(),
             offers: HashMap::new(),
+            unwanted: HashSet::new(),
             refresh: None,
             dl_pushed: Instant::now(),
             stats: load_json("stats.json"),
@@ -1418,6 +1466,7 @@ impl Browser {
     }
 
     fn show_active(&mut self) {
+        self.pw_close();
         for (i, t) in self.tabs.iter().enumerate() {
             let _ = t.webview.set_visible(i == self.active && self.panel.is_none() && !self.in_tray && t.home != Home::Own && t.pending.is_none());
             if let Some(w) = t.webview.get() {
@@ -1469,6 +1518,7 @@ impl Browser {
     }
 
     fn quit(&mut self) {
+        self.signin.end();
         if self.settings.on_close > 0 {
             self.save_session(false);
         } else {
@@ -1791,6 +1841,7 @@ impl Browser {
                 Some(Msg::TrPage(t)) => UserEvent::TrPage(id, t.chars().take(1500).collect(), false),
                 Some(Msg::Tr(t)) => UserEvent::TrAsk(id, t.to_string()),
                 Some(Msg::Key(k)) => UserEvent::PageKey(id, k.to_string()),
+                Some(Msg::Pw(k, x)) => UserEvent::Pw(id, source.to_string(), k.to_string(), passwords::Secret::new(x.to_string())),
                 None => return,
             };
             let _ = p_ipc.send_event(ev);
@@ -2270,9 +2321,69 @@ impl Browser {
         }
     }
 
+    /// Reads another browser's bookmarks and history, beside everything else.
+    fn import_go(&mut self, i: usize) {
+        let x = &mut self.import;
+        let Some(from) = x.found.get(i).filter(|_| x.busy.is_none() && x.no != [true, true]).cloned() else { return };
+        *x = Import { found: std::mem::take(&mut x.found), no: x.no, busy: Some(i), ..Default::default() };
+        let (proxy, no) = (self.proxy.clone(), x.no);
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(UserEvent::Imported(import::read(&from, !no[0], !no[1])));
+        });
+        self.push_lists();
+    }
+
+    fn imported(&mut self, got: Result<import::Got, String>) {
+        let from = self.import.busy.take().and_then(|i| self.import.found.get(i)).map(|f| f.name.clone()).unwrap_or_default();
+        match got {
+            Err(e) => self.import.err = e,
+            Ok(got) => {
+                // only what is new
+                let mut have: HashSet<String> = self.bookmarks.iter().map(|b| b.url.clone()).collect();
+                for m in got.marks {
+                    if have.insert(m.url.clone()) {
+                        self.import.marks.insert(m.url.clone());
+                        let title = if m.title.is_empty() { host_of(&m.url) } else { m.title };
+                        self.bookmarks.push(Bookmark { url: m.url, title, folder: m.folder });
+                    }
+                }
+                let mut last: HashMap<String, u64> = HashMap::new();
+                for h in &self.history {
+                    let t = last.entry(h.url.clone()).or_default();
+                    *t = h.time.max(*t);
+                }
+                // nothing of ours has to go for it, so only the newest that there is room for
+                let (room, now) = (import::PAGES.saturating_sub(self.history.len()), now());
+                for p in got.pages.into_iter().filter(|p| p.time > 0 && last.get(&p.url).is_none_or(|t| *t < p.time)).take(room) {
+                    let time = p.time.min(now);
+                    self.import.pages.insert((p.url.clone(), time));
+                    self.history.push(HistoryItem { url: p.url, title: p.title, time });
+                }
+                self.history.sort_by_key(|h| h.time);
+                let n = |n: usize, one: &str, many: &str| format!("{} {}", stats::thousands(n as u64), if n == 1 { one } else { many });
+                let (m, p, no) = (self.import.marks.len(), self.import.pages.len(), self.import.no);
+                let (marks, pages) = (n(m, "bookmark", "bookmarks"), n(p, "page of the history", "pages of the history"));
+                self.import.said = match no {
+                    _ if m + p == 0 => format!("There was nothing new in {from}."),
+                    [false, false] => format!("Done. From {from}: {marks} and {pages}."),
+                    [false, _] => format!("Done. From {from}: {marks}."),
+                    _ => format!("Done. From {from}: {pages}."),
+                };
+                self.data_dirty = true;
+            }
+        }
+        self.push_lists();
+        self.push_state();
+    }
+
     fn toggle_panel(&mut self, name: &str) {
         if !screens::knows(name) {
             return;
+        }
+        self.find.clear();
+        self.folds.clear();
+        if name == "import" && self.panel.as_deref() != Some(name) && self.import.busy.is_none() {
+            self.import = Import { found: import::here(), ..Default::default() };
         }
         if self.panel.as_deref() == Some(name) {
             self.panel = None;
@@ -2439,6 +2550,61 @@ impl Browser {
                 self.push_lists();
                 self.push_state();
             }
+            // what is typed into the search box of the history or the bookmarks
+            "find" => {
+                self.find = s("q").trim().to_lowercase();
+                self.push_lists();
+            }
+            "fold" => {
+                let f = s("folder");
+                if !self.folds.remove(&f) {
+                    self.folds.insert(f);
+                }
+                self.push_lists();
+            }
+            "bookmark_move" => {
+                let (u, to) = (s("url"), s("folder"));
+                if let Some(b) = self.bookmarks.iter_mut().find(|b| b.url == u) {
+                    b.folder = to;
+                    self.data_dirty = true;
+                    self.push_lists();
+                }
+            }
+            // with the folders that are in it
+            "folder_del" => {
+                let f = s("folder");
+                if !f.is_empty() {
+                    let inner = format!("{f} / ");
+                    self.bookmarks.retain(|b| b.folder != f && !b.folder.starts_with(&inner));
+                    self.data_dirty = true;
+                    self.push_lists();
+                    self.push_state();
+                }
+            }
+            "import_set" => {
+                if let Some(x) = v["i"].as_u64().and_then(|i| self.import.no.get_mut(i as usize)) {
+                    *x = !*x;
+                    self.push_lists();
+                }
+            }
+            "import_go" => self.import_go(v["i"].as_u64().unwrap_or(u64::MAX) as usize),
+            c if c.starts_with("pw_") => self.pw_do(c, &v),
+            "import_undo" => {
+                let (m, p) = (std::mem::take(&mut self.import.marks), std::mem::take(&mut self.import.pages));
+                self.bookmarks.retain(|b| !m.contains(&b.url));
+                self.history.retain(|h| !p.contains(&(h.url.clone(), h.time)));
+                self.import.said = "Undone. Interust is as it was before.".into();
+                self.data_dirty = true;
+                self.push_lists();
+                self.push_state();
+            }
+            // the first setup ends with it
+            "setup_import" => {
+                self.settings.setup_done = true;
+                save_json("settings.json", &self.settings);
+                self.panel = None;
+                self.toggle_panel("import");
+            }
             "history_clear" => {
                 self.history.clear();
                 self.data_dirty = true;
@@ -2526,7 +2692,7 @@ impl Browser {
                 let url = s("url");
                 if url.starts_with("http") && !self.bookmarks.iter().any(|b| b.url == url) {
                     let title = self.tabs.iter().find(|t| t.url == url && !t.title.is_empty()).map(|t| t.title.clone());
-                    self.bookmarks.insert(0, Bookmark { title: title.unwrap_or_else(|| host_of(&url)), url });
+                    self.bookmarks.insert(0, Bookmark { title: title.unwrap_or_else(|| host_of(&url)), url, folder: String::new() });
                     self.data_dirty = true;
                     self.push_lists();
                     self.push_state();
@@ -3722,7 +3888,7 @@ impl Browser {
         if self.bookmarks.iter().any(|b| b.url == url) {
             self.bookmarks.retain(|b| b.url != url);
         } else {
-            self.bookmarks.insert(0, Bookmark { url, title });
+            self.bookmarks.insert(0, Bookmark { url, title, folder: String::new() });
         }
         self.data_dirty = true;
         self.push_lists();
@@ -3805,6 +3971,7 @@ impl Browser {
                 "wall_dim" => s.wall_dim = n.unwrap_or(30).min(90) as u8,
                 "safe_sites" => s.safe_sites = b.unwrap_or(s.safe_sites),
                 "auto_update" => s.auto_update = b.unwrap_or(s.auto_update),
+                "pw_on" => s.pw_on = b.unwrap_or(s.pw_on),
                 "block_popups" => s.block_popups = b.unwrap_or(s.block_popups),
                 "heap_mb" => {
                     s.heap_mb = match n.unwrap_or(0) {
@@ -4022,7 +4189,7 @@ impl Browser {
             }
         }
         self.history.push(HistoryItem { url: url.into(), title: title.into(), time: t });
-        if self.history.len() > 3000 {
+        if self.history.len() > HISTORY {
             self.history.drain(0..500);
         }
         self.data_dirty = true;
@@ -4053,6 +4220,7 @@ impl Browser {
         let host = host_of(&self.tabs[i].url);
         let z = self.zoom.get(&host).copied().unwrap_or(1.0);
         let _ = self.tabs[i].webview.zoom(z);
+        self.pw_loaded(i);
         // a new page starts at normal volume, so give it this tab's boost again
         self.tabs[i].vol_no = false;
         if self.tabs[i].vol > 1.0 {
@@ -4370,6 +4538,7 @@ impl Browser {
             None => (o.op, o.path, 0, 0, dlhelper::Mode::New),
         };
         self.offers.insert(id, (o.op, o.url.clone(), page.clone()));
+        wvext::offered(o.op, true);
         self.eng_send(dlhelper::Cmd::Start(Box::new(dlhelper::Start {
             id,
             op: o.op,
@@ -4393,7 +4562,9 @@ impl Browser {
         let Some(v) = v else {
             // it ended without being asked to
             self.engine.close();
-            self.offers.clear();
+            for (_, (op, ..)) in self.offers.drain() {
+                wvext::offered(op, false);
+            }
             let lost: Vec<u64> = self
                 .downloads
                 .iter()
@@ -4410,8 +4581,11 @@ impl Browser {
             "accept" => {
                 let Some((op, url, page)) = self.offers.remove(&id) else { return };
                 let refreshed = id != op;
-                if !wvext::give_up(op) {
-                    // WebView2 finished first, or the user cancelled
+                if !wvext::give_up(op, v["path"].as_str().unwrap_or("")) {
+                    // WebView2 finished first, or the user cancelled; what the helper has is of no use
+                    if !refreshed {
+                        self.unwanted.insert(id);
+                    }
                     self.engine.write(&if refreshed {
                         dlhelper::Cmd::Stop { id }
                     } else {
@@ -4441,11 +4615,23 @@ impl Browser {
             "reject" => {
                 // WebView2 simply goes on with its download
                 if let Some((op, ..)) = self.offers.remove(&id) {
+                    wvext::offered(op, false);
                     if op != id {
                         if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
                             d.note = "That was a different file.".into();
                         }
                         self.push_dl();
+                    }
+                }
+            }
+            "up" if self.unwanted.contains(&id) => {
+                // it was as quick, and its file lies beside the other one
+                if v["state"] == "done" {
+                    self.unwanted.remove(&id);
+                    let twice = v["path"].as_str().unwrap_or("");
+                    let own = self.downloads.iter().find(|d| d.id == id).map(|d| d.path.clone()).unwrap_or_default();
+                    if !twice.is_empty() && !dlwatch::same_place(twice, &own) {
+                        let _ = fs::remove_file(twice);
                     }
                 }
             }
@@ -4528,6 +4714,7 @@ impl Browser {
             "cancel" => {
                 let path = PathBuf::from(&d.path);
                 if self.engine.running() {
+                    self.unwanted.insert(id);
                     self.engine.write(&dlhelper::Cmd::Drop { id, path });
                 } else {
                     dlhelper::remove_parts(&path);
@@ -4643,7 +4830,7 @@ impl Browser {
         if self.panel.as_deref() != Some("links") {
             self.toggle_panel("links");
         }
-        screens::found(&g);
+        screens::links_found(&g);
     }
 
     fn add_links(&mut self, v: &Value) {
@@ -4931,11 +5118,17 @@ impl Browser {
             give_back();
         }
         self.measure();
+        // (what is kept for "Undo" only as long as it is there)
+        if self.panel.as_deref() != Some("import") && self.import.busy.is_none() && !self.import.found.is_empty() {
+            self.import = Import::default();
+            give_back();
+        }
         if self.home_own == 1 && native::editing().is_none() {
             self.home_done(); // (left by going to another tab)
         }
         self.check_minimized();
         self.check_front();
+        self.pw_tick();
         if self.panel.as_deref() == Some("memory") {
             self.push_parts();
         }
@@ -5096,6 +5289,7 @@ impl Browser {
         for (k, v) in theme_vars(&self.settings.theme) {
             theme.insert(k.to_string(), Value::String(v));
         }
+        let (pw, pw_ask) = self.pw_state();
         let st = json!({
             "tabs": tabs,
             "groups": groups,
@@ -5115,6 +5309,8 @@ impl Browser {
             "theme": theme,
             "menu": self.menu,
             "after": self.after,
+            "pw": pw,
+            "pw_ask": pw_ask,
             "power": self.power_at.map(|t| 60u64.saturating_sub(t.elapsed().as_secs())),
             "pinned": self.home.iter().any(|h| h.url == t.url),
             "can_pin": t.url.starts_with("http") && self.home.len() < homepage::MAX_SITES,
@@ -5126,14 +5322,53 @@ impl Browser {
 
     fn push_lists(&self) {
         match self.panel.as_deref().unwrap_or("") {
-            "history" => screens::call("history", &json!(self.history.iter().rev().take(500).collect::<Vec<_>>())),
-            "bookmarks" => screens::call("bookmarks", &json!(self.bookmarks)),
+            "history" => {
+                let mut l: Vec<_> = self.history.iter().rev().filter(|h| self.finds(&h.title, &h.url)).take(LINES + 1).collect();
+                let more = l.len() > LINES;
+                l.truncate(LINES);
+                screens::call("history", &json!({"list": l, "more": more, "any": !self.history.is_empty()}));
+            }
+            "bookmarks" => {
+                // the folders in the order in which they come
+                let mut folders: Vec<(&str, usize, bool)> = Vec::new();
+                for b in self.bookmarks.iter().filter(|b| !b.folder.is_empty()) {
+                    match folders.iter_mut().find(|f| f.0 == b.folder) {
+                        Some(f) => f.1 += 1,
+                        None => folders.push((&b.folder, 1, self.folds.contains(&b.folder))),
+                    }
+                }
+                let find = !self.find.is_empty();
+                // (each folder that is open has so many lines of its own)
+                let (mut n, mut more) = (HashMap::new(), false);
+                let l: Vec<_> = self
+                    .bookmarks
+                    .iter()
+                    .filter(|b| if find { self.finds(&b.title, &b.url) } else { b.folder.is_empty() || self.folds.contains(&b.folder) })
+                    .filter(|b| {
+                        let n: &mut usize = n.entry(if find { "" } else { &b.folder }).or_default();
+                        *n += 1;
+                        more |= *n > LINES;
+                        *n <= LINES
+                    })
+                    .collect();
+                screens::call("bookmarks", &json!({"list": l, "folders": folders, "find": find, "more": more, "any": !self.bookmarks.is_empty()}));
+            }
+            "passwords" => self.push_passwords(),
+            "import" => {
+                let x = &self.import;
+                let found: Vec<_> = x.found.iter().map(|f| [&f.name, &f.who]).collect();
+                screens::call("import", &json!({"found": found, "no": x.no, "busy": x.busy, "said": x.said, "err": x.err, "undo": x.marks.len() + x.pages.len() > 0}));
+            }
             "stats" => screens::call("stats", &json!(self.stats)),
             "downloads" => screens::call("downloads", &json!(self.downloads)),
             "settings" => self.push_update(),
             "extensions" => screens::call("extensions", &self.ext_list()),
             _ => {}
         }
+    }
+
+    fn finds(&self, title: &str, url: &str) -> bool {
+        self.find.is_empty() || title.to_lowercase().contains(&self.find) || url.to_lowercase().contains(&self.find)
     }
 
     /// Everything on the Extensions screen.
@@ -5223,6 +5458,9 @@ impl Browser {
                 tray::Act::Quit => self.quit(),
             },
             UserEvent::Link(u) => self.on_link(&u, false),
+            UserEvent::Imported(g) => self.imported(g),
+            UserEvent::Pw(id, source, kind, x) => self.on_pw(id, &source, &kind, x),
+            UserEvent::PwOwner(a) => self.pw_owner(a),
             UserEvent::CrxRequest(link) => self.crx_install(&link),
             UserEvent::CrxReady(res) => self.on_crx_ready(res),
             UserEvent::CrxAdded(id, name, r) => self.on_crx_added(id, name, r),
@@ -5440,12 +5678,16 @@ fn start() -> wry::Result<()> {
                 }
             }
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
+                browser.pw_close();
                 browser.apply_layout();
                 browser.check_minimized();
             }
+            Event::WindowEvent { event: WindowEvent::Moved(_), .. } => browser.pw_close(),
             Event::WindowEvent { event: WindowEvent::Focused(on), .. } => {
                 if on {
                     browser.check_minimized();
+                } else {
+                    browser.pw_close();
                 }
                 browser.check_front(); // asks Windows; `on` alone would be wrong (see front.rs)
             }

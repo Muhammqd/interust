@@ -211,7 +211,7 @@ First pass, before a Windows type-check was set up:
 - `SetProcessWorkingSetSize` is only available as `SetProcessWorkingSetSizeEx` in `windows` 0.58.
 
 ## Ideas not done yet
-Bookmarks bar, tab search, reader mode, sync, password manager, real network-level blocking with
+Bookmarks bar, tab search, reader mode, sync, real network-level blocking with
 `WebResourceRequested` (needs the `webview2-com` crate), session restore, find bar UI.
 
 ## Version 0.14: popups and redirects to ads
@@ -424,3 +424,28 @@ His words: "can we make the homepage customizable to move the icons and writings
 - `opener.rs`: the default browser. `entries()` is what Windows has to know (below HKCU; the setup writes the same, a unit test compares them). Interust writes it itself only when "Make default" in Settings is pressed, so a test copy does not take over from an installed one. Windows lets only the user choose, so the button opens the Windows settings.
 - A link comes as `interust.exe --open "<link>"`. All after `--open` is one link, so it cannot carry other orders. `clean()` lets through http, https and pages of this computer (htm, html, xht, xhtml, pdf, svg; not from the network). If Interust runs already, the link goes over with WM_COPYDATA to a hidden window (`InterustLinks`), is checked there again and opens as a new tab (`on_link`). At a first start for a link the setup page waits for the next time.
 - Not tested here: the real Windows settings page and a real click on a link in another program under Windows. In Wine the registry entries, starting with a link, handing over (also five at once, from the tray, minimized) and the setup were tested.
+
+## Version 0.26.0: bookmarks and history from other browsers (step 1; saved passwords are step 2)
+- `import.rs`: `find()` looks for browsers and their profiles in the usual folders. `read()` copies the database to a folder of its own in TEMP (with `-wal` and `-journal`), reads it with `winsqlite3.dll` (a part of Windows, loaded only for this) and deletes the copy. Bookmarks of Chrome and its relatives are a JSON file; Firefox has all in `places.sqlite`. Only http and https come through.
+- It runs in a thread (`import_go`) and ends in `UserEvent::Imported` (`imported`). Only what is new is added; the history is filled up to 4,500 pages at most, so nothing of ours is pushed out (5,000 are kept now). `self.import` holds what was added for "Undo" and is emptied when the screen is left (`tick`).
+- Bookmarks have a `folder` ("School / Biology"). There is no way yet to make a new folder by hand, only to move bookmarks between those that exist.
+- The search in History and Bookmarks is done by main.rs (`find`, `fold`), which sends at most 500 lines per list. With everything sent to the screen, long lists needed 50 MB more. For the same reason the right-click menu of a line is put together only when it is asked for (`Screen::ctx`).
+- Saved passwords are not read on purpose: Chrome and Edge lock them to their own program, and only malware goes around that. Agreed plan for step 2: a small password manager (encrypted with DPAPI) and the import of the CSV file that the other browser exports. (Done in 0.27.0.)
+- Tested in Wine with the real history file of a Chromium, a made-up Firefox file with everything still in `-wal`, 200,000 pages, locked and broken files. Not tested: real Chrome, Edge and Firefox under Windows, and the winsqlite3.dll of Windows itself (a build of the same SQLite stood in).
+
+## Version 0.26.1: downloads that stood still
+His report: Interust-Setup.exe (9.6 MB) from GitHub was complete in the folder, but the card stayed at "9.6 MB of 9.6 MB", or the bar stood still until Pause and Resume.
+- Cause: WebView2 sometimes sends no more `BytesReceivedChanged` and `StateChanged`, and its state stays "in progress" although the file has its final name (WebView2Feedback #5857, #5638, #4435; open at Microsoft). `Pause` made us read the numbers again, that is why the bar moved.
+- `dlwatch.rs` now owns the engine's download operations. A timer asks every 400 ms while one of them runs, and `Disk` looks at the file: it gets its real name only at the very end, so a file of that name and size means "done"; before that the size of the ".crdownload" file moves the bar when the engine is silent.
+- When engine and helper both finish the same file, `unwanted` makes sure that only one stays.
+- Tested in Wine with an imitation of such a silent download (`testop.rs`, only in my tests), also together with the real helper. The real bug cannot be made to happen here.
+
+## Version 0.27.0: saved passwords (step 2), and tabs that slid under the plus
+- `passwords.rs`: the store (`Vault`), the rule where a password may be offered (`fits`), reading and writing CSV. One file, `passwords.bin`, locked with DPAPI (CryptProtectData, this Windows user). In memory only addresses and user names; the file is opened for each password that is needed, and the text is wiped (`Secret`). A file that Windows does not open is never overwritten: it becomes `passwords.old`.
+- `fits`: exactly the same scheme, host and port, or, only on https, the usual other names of one website (www., m., login. ...), never on services where everybody gets a name (`popups::shared`). An address saved with https is never offered on http.
+- `page.js`, "passwords": tells only where the box is (`pwask`), what was typed (`pwtry`) and whether the box is gone (`pwok`). Only trusted events, only the top page (WebView2 gives messages of frames to another object), never in a sandboxed page. It never learns which passwords there are.
+- `signin.rs`: the address comes from the engine (`Source` of the message). Before filling in, `webview.url()` is checked again, and the script itself begins with `location.origin===`. Nothing is saved from incognito tabs. `fillbox.rs`: the list below the box; it never takes the keyboard (WS_EX_NOACTIVATE), the page sends the arrow keys.
+- `owner.rs`: Windows Hello (UserConsentVerifier) before a password is shown, copied or exported, good for two minutes; without PIN/finger/face only a question. Copied passwords are kept out of the clipboard history and removed after a minute.
+- Not done: sign-in boxes in frames of other websites, adding a password by hand, suggesting strong passwords, passkeys.
+- Tabs: `draw_bar` paints the strip first, then covers what is beyond `tabs_end()`, then the rest; `at()` gives clicks beyond it to the buttons.
+- Tests: unit tests in `passwords.rs`; the page part with real Chromium on 17 kinds of sign-in pages; the rest with the stand-in engine under Wine. Not tested: Windows Hello, real WebView2.

@@ -251,6 +251,7 @@ pub fn settings(b: &mut Build, t: &Theme, v: &Value, restart: bool, default: Opt
         _ => "All tabs are closed. The other choices keep them",
     };
     p.row("When you close the window", what, vec![p.numbers("on_close", &[(0, "Close Interust"), (1, "Close, and open the same tabs next time"), (2, "Keep running next to the clock")], false)]);
+    p.row("Import from another browser", "Copies the bookmarks and the history of Chrome, Edge, Brave, Opera, Firefox and others on this computer", vec![p.button("Import\u{2026}", Act::Send(json!({"c": "panel", "name": "import"})))]);
     p.row("Clear browsing data", "Cookies, cache and site data from normal tabs", vec![p.once("Clear browsing data", json!({"c": "clear_data"}))]);
     p.row("First-start setup", "The welcome page where you choose a theme", vec![p.button("Open", Act::Send(json!({"c": "panel", "name": "setup"})))]);
 
@@ -321,6 +322,10 @@ pub fn settings(b: &mut Build, t: &Theme, v: &Value, restart: bool, default: Opt
         p.under(site, "Popups are allowed on this site", vec![p.button("Remove", Act::Send(json!({"c": "popup_forget", "site": site})))]);
     }
 
+    p.sec("Passwords");
+    p.row("Save and fill in passwords", "Asks after you sign in to a website, and offers the saved ones when you click the box for signing in. Not saved from incognito tabs", vec![p.toggle("pw_on")]);
+    p.row("Saved passwords", "See, search, copy, delete, import and export them. Windows keeps the file locked for your Windows account", vec![p.button("Open", Act::Send(json!({"c": "panel", "name": "passwords"})))]);
+
     p.sec("Downloads");
     let dir = p.str("dl_dir").to_string();
     p.row("Download folder", &format!("New downloads are saved in {}", if dir.is_empty() { "your Downloads folder" } else { &dir }), p.folder(""));
@@ -382,6 +387,144 @@ pub fn settings(b: &mut Build, t: &Theme, v: &Value, restart: bool, default: Opt
     p.b.text(&format!("Interust {now} \u{b7} Chromium engine (WebView2) \u{b7} fast downloads by Mister Download Manager\u{2019}s engine (GPL-3.0)"), style(13.0), t.muted, 0.0);
 }
 
+/// Bookmarks and history from another browser. `v`: which there are, and how far it is.
+pub fn import(b: &mut Build, t: &Theme, v: &Value) {
+    let mut p = Page { b, t, v, done: &None };
+    p.b.text("Import from another browser", style(22.0).semi(), t.text, 6.0);
+    p.b.text("Copies bookmarks and history into Interust. Nothing is changed in the other browser, and nothing is sent over the internet.", style(13.0), t.muted, 0.0);
+    let (said, err, busy) = (p.str("said").to_string(), p.str("err").to_string(), v["busy"].as_u64());
+    if !(said.is_empty() && err.is_empty()) {
+        p.b.y += p.k(16.0);
+        let st = style(14.0).semi();
+        if err.is_empty() {
+            p.b.text(&said, st, t.acc, 0.0);
+        } else {
+            p.b.text(&err, st, red(t), 0.0);
+        }
+        if v["undo"] == true {
+            p.b.y += p.k(10.0);
+            p.b.flow(vec![(K::Btn("Show bookmarks".into(), true), Act::Send(json!({"c": "panel", "name": "bookmarks"}))), (K::Btn("Undo".into(), true), Act::Send(json!({"c": "import_undo"})))], 34.0);
+        }
+    }
+    p.sec("What to copy");
+    for (i, name, what) in [(0, "Bookmarks", "With their folders. What you already have is not added twice"), (1, "History", "The newest pages, up to 4,500")] {
+        let on = v["no"][i] != true;
+        let part = Part(K::Toggle(on), if busy.is_some() { Act::None } else { Act::Send(json!({"c": "import_set", "i": i})) }, p.k(42.0), p.k(24.0), String::new());
+        p.row(name, what, vec![part]);
+    }
+    p.sec("From");
+    let none = v["no"] == json!([true, true]);
+    let found = v["found"].as_array().cloned().unwrap_or_default();
+    for (i, f) in found.iter().enumerate() {
+        let now = busy == Some(i as u64);
+        let label = if now { "Importing\u{2026}" } else { "Import" };
+        let act = if busy.is_some() || none { Act::None } else { Act::Send(json!({"c": "import_go", "i": i})) };
+        p.row(f[0].as_str().unwrap_or(""), f[1].as_str().unwrap_or(""), vec![p.main(label, act)]);
+    }
+    if found.is_empty() {
+        p.b.y += p.k(12.0);
+        p.b.text("No other browser was found on this computer.", style(14.0), t.text, 0.0);
+    }
+    p.sec("Passwords");
+    p.row("From a file", "The other browser keeps its passwords locked for all other programs, but it can write them into a file for you. Export them there, then choose the file here", vec![p.main("Choose file\u{2026}", if busy.is_some() { Act::None } else { Act::Send(json!({"c": "pw_import"})) })]);
+    how(&mut p);
+}
+/// How to get the file from the other browsers.
+fn how(p: &mut Page) {
+    let l = [
+        ("Chrome", "Type chrome://password-manager/settings into its address bar, then choose Export passwords"),
+        ("Edge", "Settings, Passwords and autofill, Microsoft Password Manager, then Export passwords"),
+        ("Brave, Opera", "Settings, search for \u{201c}password\u{201d}, open the password manager, then Export passwords"),
+        ("Firefox", "Type about:logins into its address bar, press the three dots, then Export passwords"),
+    ];
+    p.b.y += p.k(4.0);
+    let (s, first) = (p.b.s, p.k(110.0));
+    for (who, what) in l {
+        let st = style(12.0 * s).wrap();
+        let w = (p.b.w - first).min(p.k(640.0)).max(p.k(60.0));
+        let h = paint::measure(what, st, w).1.ceil();
+        p.b.put(R::new(p.b.x, p.b.y, first, h), K::Text(who.into(), style(12.0 * s).semi().wrap(), p.t.text), Act::None);
+        p.b.put(R::new(p.b.x + first, p.b.y, w, h), K::Text(what.into(), st, p.t.muted), Act::None);
+        p.b.y += h + p.k(8.0);
+    }
+}
+
+/// The saved passwords.
+pub fn passwords(b: &mut Build, t: &Theme, v: &Value) {
+    let mut p = Page { b, t, v, done: &None };
+    p.b.text("Passwords", style(22.0).semi(), t.text, 6.0);
+    p.b.text("Kept only on this computer, in a file that Windows locks for your Windows account. To see or copy one, Windows asks whether it is you.", style(13.0), t.muted, 0.0);
+    let (said, err, any) = (p.str("said").to_string(), p.str("err").to_string(), p.num("any"));
+    let st = style(13.0).semi();
+    if !err.is_empty() {
+        p.b.y += p.k(14.0);
+        p.b.text(&err, st, red(t), 0.0);
+    } else if !said.is_empty() {
+        p.b.y += p.k(14.0);
+        p.b.text(&said, st, t.acc, 0.0);
+    }
+    if p.on("locked") {
+        p.b.y += p.k(14.0);
+        p.b.text("Windows does not open the saved passwords. This happens when the file comes from another computer or account, or when somebody else has set a new Windows password for you. The next one you save begins a new file; the old one stays beside it as passwords.old.", st, red(t), 0.0);
+    }
+    p.b.y += p.k(16.0);
+    let send = |v: Value| Act::Send(v);
+    let l = vec![
+        (K::Pri("Import from a file\u{2026}".into(), true), send(json!({"c": "pw_import"}))),
+        (K::Btn("Export\u{2026}".into(), any > 0), send(json!({"c": "pw_export"}))),
+        (K::Btn("Delete all".into(), any > 0), Act::Ask(format!("Delete all {any} saved passwords? This cannot be undone."), json!({"c": "pw_del_all"}))),
+    ];
+    p.b.flow(l, 36.0);
+    p.b.y += p.k(10.0);
+    let r = R::new(p.b.x, p.b.y, p.k(420.0).min(p.b.w), p.k(36.0));
+    p.b.put(r, K::Edit(0, "Search passwords".into()), Act::Focus(0));
+    p.b.y += p.k(36.0 + 12.0);
+    let l = v["list"].as_array().cloned().unwrap_or_default();
+    for x in &l {
+        let (site, name, user) = (x["site"].as_str().unwrap_or(""), x["name"].as_str().unwrap_or(""), x["user"].as_str().unwrap_or(""));
+        let cmd = |c: &str| json!({"c": c, "site": site, "user": user});
+        let shown = x["shown"].as_str();
+        let r = R::new(p.b.x, p.b.y, p.b.w, p.k(56.0));
+        let mut end = r.right() - p.k(8.0) - p.k(25.0);
+        let cross = R::new(end, r.y + p.k(15.0), p.k(25.0), p.k(25.0));
+        end -= p.k(8.0);
+        let mut buttons = Vec::new();
+        for (label, c) in [("Copy", "pw_copy"), if shown.is_some() { ("Hide", "pw_hide") } else { ("Show", "pw_show") }] {
+            let w = (paint::width(label, style(12.0 * p.b.s)) + 22.0 * p.b.s).ceil();
+            end -= w;
+            buttons.push((R::new(end, r.y + p.k(13.0), w, p.k(30.0)), label, c));
+            end -= p.k(4.0);
+        }
+        let who = if user.is_empty() { "(no user name)" } else { user };
+        let what = shown.map_or_else(|| who.to_string(), |s| format!("{who}    Password:  {s}"));
+        let ctx = vec![json!(["Open website", {"c": "open_tab", "url": site}]), json!(["Copy password", cmd("pw_copy")])];
+        p.b.v.push(El { r, tip: shown.map(|_| what.clone()).unwrap_or_default(), k: K::Ext(name.into(), what, end - p.k(10.0)), act: Act::None, mid: Value::Null, ctx });
+        for (r, label, c) in buttons.into_iter().rev() {
+            p.b.put(r, K::CardBtn(label.into()), send(cmd(c)));
+        }
+        p.b.put(cross, K::X, Act::Ask(format!("Delete the saved password of {who} for {name}?"), cmd("pw_del")));
+        p.b.put(R::new(r.x, r.bottom(), r.w, p.b.s.max(1.0).round()), K::Line, Act::None);
+        p.b.y += r.h + p.b.s.max(1.0).round();
+    }
+    let say = if any == 0 { "No passwords yet. Sign in to a website and Interust asks whether to save it, or import a file from another browser." } else if l.is_empty() { "Nothing found." } else if p.on("more") { "There are more. Search to find the others." } else { "" };
+    if !say.is_empty() {
+        p.b.y += p.k(18.0);
+        p.b.text(say, style(13.0), t.muted, 0.0);
+    }
+    if any == 0 {
+        p.sec("From another browser");
+        p.b.y += p.k(8.0);
+        how(&mut p);
+    }
+    let never: Vec<&str> = v["never"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !never.is_empty() {
+        p.sec("Never saved");
+        for x in never {
+            p.row(x.strip_prefix("https://").unwrap_or(x), "Interust does not ask on this website", vec![p.button("Ask again", Act::Send(json!({"c": "pw_ask_again", "site": x})))]);
+        }
+    }
+}
+
 /// The welcome page. `hh`: how high the window is, for the middle of it.
 pub fn setup(b: &mut Build, t: &Theme, v: &Value, all: f32, hh: f32) {
     let s = b.s;
@@ -414,7 +557,7 @@ pub fn setup(b: &mut Build, t: &Theme, v: &Value, all: f32, hh: f32) {
     }
     b.y += k(28.0);
     b.y += k(28.0);
-    b.flow(vec![(K::Pri("Start browsing".into(), true), Act::Send(json!({"c": "setup_done"}))), (K::Btn("Skip".into(), true), Act::Skip)], 38.0);
+    b.flow(vec![(K::Pri("Start browsing".into(), true), Act::Send(json!({"c": "setup_done"}))), (K::Btn("Import from another browser\u{2026}".into(), true), Act::Send(json!({"c": "setup_import"}))), (K::Btn("Skip".into(), true), Act::Skip)], 38.0);
     let down = ((hh - b.y) / 2.0).max(k(24.0)).round();
     for e in &mut b.v {
         e.r.y += down;

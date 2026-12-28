@@ -23,6 +23,8 @@ The number in the toolbar always shows how much memory Interust uses. You can se
 - **Downloads fast.** Big files come in several parts at once, and go on after a lost connection or a restart.
 - **Translates pages** into 16 languages, among them Arabic and Kurdish.
 - **Makes quiet videos louder** with a volume boost.
+- **Takes your bookmarks and history along.** One click copies them from Chrome, Edge, Brave, Opera, Firefox and others.
+- **Saves your passwords.** It asks after you sign in, and fills them in only on the website they belong to, when you choose to. They stay on your computer, locked by Windows. You can import them from other browsers.
 - **Can be your default browser.** Links in other programs then open in Interust. The button for it is in Settings.
 - **Keeps your tabs.** Group them, let them stay open next to the clock, or have them back at the next start.
 
@@ -61,6 +63,7 @@ Please read this before you use Interust.
 - **Nothing blocks everything.** The ad blocker, the popup blocker and the warnings about dangerous websites can miss something or block too much. Keep Windows and your antivirus up to date, and think before you open a file or type a password.
 - **Incognito does not make you anonymous.** Websites, your internet provider and the owner of your network can still see what you do.
 - **Extensions and websites are made by others.** Nobody here has checked them. An extension can read what you see and type, so install only what you trust.
+- **Saved passwords are only as safe as your Windows account.** They are locked for it, but a virus that already runs on your computer can get at them, like in every browser. Keep a copy of important passwords somewhere else, and use two-step sign-in where a website has it.
 - **Keep a copy of what matters to you.** Bookmarks, tabs, settings and downloads can be lost through a mistake in the program or a broken update.
 - **Interust is an independent project.** It does not belong to Microsoft, Google or any other company named here, and none of them supports it. The names belong to their owners.
 

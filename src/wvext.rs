@@ -129,7 +129,6 @@ pub struct Kept {
 #[cfg(windows)]
 mod imp {
     use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
@@ -148,6 +147,8 @@ mod imp {
     use wry::{WebView, WebViewExtWindows};
 
     use super::{page_items, target_path, DlInfo, Kept, Offer, Target};
+    use crate::dlwatch::{follow, report};
+    pub use crate::dlwatch::{control, give_up, offered};
     use crate::dlhelper::Cookie;
     use crate::sorting::Dirs;
 
@@ -346,13 +347,7 @@ mod imp {
 
     // ---- downloads
 
-    struct Op {
-        op: ICoreWebView2DownloadOperation,
-        incog: bool,
-        tell: Rc<dyn Fn(DlInfo)>,
-    }
     thread_local! {
-        static OPS: RefCell<HashMap<u64, Rc<Op>>> = RefCell::new(HashMap::new());
         static DIRS: RefCell<Dirs> = RefCell::default();
         /// Smallest file offered to the helper; 0 = none.
         static FAST_MIN: Cell<i64> = const { Cell::new(0) };
@@ -382,14 +377,6 @@ mod imp {
     /// Numbers for new downloads start here (after those kept from the last run).
     pub fn first_id(id: u64) {
         NEXT.with(|n| n.set(id.max(1)));
-    }
-
-    /// The helper has the file: end WebView2's own download of it, unseen. False when that is
-    /// already over (finished or cancelled).
-    pub fn give_up(id: u64) -> bool {
-        let Some(o) = OPS.with(|m| m.borrow_mut().remove(&id)) else { return false };
-        let _ = unsafe { o.op.Cancel() };
-        true
     }
 
     fn agent_of(core: &ICoreWebView2) -> String {
@@ -489,45 +476,6 @@ mod imp {
         }
     }
 
-    fn report(id: u64) {
-        let Some(o) = OPS.with(|m| m.borrow().get(&id).cloned()) else { return };
-        let (mut got, mut total) = (0i64, 0i64);
-        let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
-        let mut why = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
-        unsafe {
-            let _ = o.op.BytesReceived(&mut got);
-            let _ = o.op.TotalBytesToReceive(&mut total);
-            let _ = o.op.State(&mut st);
-            let _ = o.op.InterruptReason(&mut why);
-        }
-        let state = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-            "done"
-        } else if st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-            "downloading"
-        } else if why == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
-            "paused"
-        } else if why == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
-            "canceled"
-        } else {
-            "failed"
-        };
-        let info = DlInfo {
-            id,
-            url: text(|p| unsafe { o.op.Uri(p) }),
-            path: text(|p| unsafe { o.op.ResultFilePath(p) }),
-            got,
-            total: total.max(0),
-            state,
-            can_resume: flag(|b| unsafe { o.op.CanResume(b) }),
-            incog: o.incog,
-            ..Default::default()
-        };
-        if state == "done" || state == "canceled" {
-            OPS.with(|m| m.borrow_mut().remove(&id));
-        }
-        (o.tell)(info);
-    }
-
     pub fn watch_downloads(
         wv: &WebView,
         incog: bool,
@@ -552,7 +500,7 @@ mod imp {
                         }
                     }
                 }
-                OPS.with(|m| m.borrow_mut().insert(id, Rc::new(Op { op: op.clone(), incog, tell: tell.clone() })));
+                follow(id, &op, &PathBuf::from(text(|p| args.ResultFilePath(p))), incog, tell.clone());
                 let last = Cell::new(Instant::now());
                 op.add_BytesReceivedChanged(
                     &BytesReceivedChangedEventHandler::create(Box::new(move |_, _| {
@@ -577,10 +525,10 @@ mod imp {
             // that it can fetch the file, so nothing is lost when it cannot.
             let min = FAST_MIN.with(Cell::get);
             let (mut total, mut mime, mut url) = (0i64, String::new(), String::new());
-            if let Some(o) = OPS.with(|m| m.borrow().get(&id).cloned()) {
-                let _ = unsafe { o.op.TotalBytesToReceive(&mut total) };
-                mime = text(|p| unsafe { o.op.MimeType(p) });
-                url = text(|p| unsafe { o.op.Uri(p) });
+            if let Ok(op) = unsafe { args.DownloadOperation() } {
+                let _ = unsafe { op.TotalBytesToReceive(&mut total) };
+                mime = text(|p| unsafe { op.MimeType(p) });
+                url = text(|p| unsafe { op.Uri(p) });
             }
             let web = url.starts_with("https://") || url.starts_with("http://");
             if let (Some(core), true) = (core, web && !incog && min > 0 && total >= min) {
@@ -608,20 +556,6 @@ mod imp {
                 .and_then(|c| c.cast::<ICoreWebView2_4>())
                 .and_then(|c| c.add_DownloadStarting(&start, &mut EventRegistrationToken::default()))
         };
-    }
-
-    /// `what`: pause, resume or cancel.
-    pub fn control(id: u64, what: &str) {
-        let Some(o) = OPS.with(|m| m.borrow().get(&id).cloned()) else { return };
-        let _ = unsafe {
-            match what {
-                "pause" => o.op.Pause(),
-                "resume" => o.op.Resume(),
-                "cancel" => o.op.Cancel(),
-                _ => Ok(()),
-            }
-        };
-        report(id);
     }
 }
 
@@ -655,9 +589,10 @@ mod imp {
     pub fn watch_downloads(_: &WebView, _: bool, _: impl Fn(DlInfo) + 'static, _: impl Fn(Offer) + 'static) {}
     pub fn set_fast_min(_: i64) {}
     pub fn first_id(_: u64) {}
-    pub fn give_up(_: u64) -> bool {
+    pub fn give_up(_: u64, _: &str) -> bool {
         false
     }
+    pub fn offered(_: u64, _: bool) {}
     pub fn identity(_: &WebView, _: &str, done: impl FnOnce(Vec<Cookie>, String) + 'static) {
         done(Vec::new(), String::new());
     }

@@ -30,9 +30,11 @@ const CROSS: &str = "M7 7 17 17M17 7 7 17";
 const TICK: &str = "M5 12.5 10 17.5 19 7.5";
 /// the last quarter of a circle
 const QUARTER: &str = "M12 12H24C24 18.6 18.6 24 12 24Z";
+const RIGHT: &str = "M9.5 7 14.5 12 9.5 17z";
 const OPEN: &str = "M7 9.5 12 14.5 17 9.5z";
 /// "Free memory now" says "Done" for so long.
 const DONE_MS: u32 = 4000;
+
 // timers
 const DONE: usize = 1;
 const TIP: usize = 2;
@@ -61,7 +63,7 @@ const LINKS_SAY: &str = "One link per line. For numbered files, write photo[01-2
 
 /// Is this screen one of those here?
 pub fn knows(name: &str) -> bool {
-    matches!(name, "history" | "bookmarks" | "downloads" | "links" | "memory" | "stats" | "settings" | "setup" | "extensions")
+    matches!(name, "history" | "bookmarks" | "downloads" | "links" | "memory" | "stats" | "settings" | "setup" | "extensions" | "import" | "passwords")
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -128,6 +130,8 @@ pub enum K {
     Link(bool, String, String, String),
     /// a line of a list
     Row { title: String, sub: String, right: String },
+    /// a folder of the bookmarks: its name, how many are in it, and whether it is open
+    Folder(String, usize, bool),
     /// an extension: its name, what is said about it, and where its buttons begin
     Ext(String, String, f32),
     X,
@@ -348,7 +352,7 @@ pub fn call(name: &str, v: &Value) {
 }
 
 /// The links or pictures that were found on a page.
-pub fn found(v: &Value) {
+pub fn links_found(v: &Value) {
     with(|n| n.links = links::List::found(v));
     refresh_from_top();
     if with(|n| n.name == "links") == Some(true) {
@@ -389,7 +393,7 @@ fn write(e: HWND, t: &str) {
 /// The keyboard to the screen.
 pub fn focus() {
     let box_ = |n: &Screen| match n.name.as_str() {
-        "history" => n.edits[0],
+        "history" | "bookmarks" | "passwords" => n.edits[0],
         "links" if n.links.items.is_empty() => n.edits[1],
         "extensions" => n.edits[STORE],
         _ => n.h,
@@ -545,14 +549,8 @@ impl Build {
     fn site(&mut self, title: &str, url: &str, right: String, del: Value) {
         let k = |v: f32| (v * self.s).round();
         let r = R::new(self.x, self.y, self.w, k(55.0));
-        let ctx = vec![
-            json!(["Open in new tab", {"c": "open_tab", "url": url}]),
-            json!(["Open in incognito tab", {"c": "open_tab", "url": url, "incog": true}]),
-            json!("-"),
-            json!(["Delete", del]),
-        ];
         let x = R::new(r.right() - k(32.0), r.y + k(15.0), k(25.0), k(25.0));
-        self.v.push(El { r, k: K::Row { title: if title.is_empty() { url } else { title }.into(), sub: url.into(), right }, act: Act::Send(json!({"c": "open", "url": url})), mid: json!({"c": "open_tab", "url": url}), ctx, tip: String::new() });
+        self.v.push(El { r, k: K::Row { title: if title.is_empty() { url } else { title }.into(), sub: url.into(), right }, act: Act::Send(json!({"c": "open", "url": url})), mid: json!({"c": "open_tab", "url": url}), ctx: Vec::new(), tip: String::new() });
         self.put(x, K::X, Act::Send(del));
         self.y += r.h;
     }
@@ -611,30 +609,67 @@ impl Screen {
                 let qw = k(420.0).min(b.w).min((b.w - bw - k(12.0)).max(k(200.0)));
                 b.put(R::new(b.x, y, qw, k(36.0)), K::Edit(0, "Search history".into()), Act::Focus(0));
                 let (bx, by) = if qw + k(12.0) + bw <= b.w { (b.x + qw + k(12.0), y) } else { (b.x, y + k(44.0)) };
-                b.button(bx, by, clear, list(&self.data) > 0, Act::Send(json!({"c": "history_clear"})));
+                b.button(bx, by, clear, self.data["any"] == true, Act::Send(json!({"c": "history_clear"})));
                 b.y = by + k(36.0) + k(14.0);
-                let f = find.trim().to_lowercase();
-                let before = b.v.len();
-                for h in self.data.as_array().into_iter().flatten() {
-                    let (n, u) = (st(h, "title"), st(h, "url"));
-                    if f.is_empty() || n.to_lowercase().contains(&f) || u.to_lowercase().contains(&f) {
-                        b.site(&n, &u, stats::when(h["time"].as_u64().unwrap_or(0)), json!({"c": "history_del", "url": u, "time": h["time"]}));
-                    }
+                for h in self.data["list"].as_array().into_iter().flatten() {
+                    let u = st(h, "url");
+                    b.site(&st(h, "title"), &u, stats::when(h["time"].as_u64().unwrap_or(0)), json!({"c": "history_del", "url": u, "time": h["time"]}));
                 }
-                if b.v.len() == before && !self.data.is_null() {
-                    empty(&mut b, if f.is_empty() { "Nothing here yet." } else { "Nothing found." });
+                if list(&self.data["list"]) == 0 && !self.data.is_null() {
+                    empty(&mut b, if self.data["any"] == true { "Nothing found." } else { "Nothing here yet." });
+                } else if self.data["more"] == true {
+                    empty(&mut b, "There is more. Search to find older pages.");
                 }
             }
             "bookmarks" => {
                 title(&mut b, "Bookmarks", "Press Ctrl+D or the star in the address bar to add the current page.");
-                for h in self.data.as_array().into_iter().flatten() {
+                let label = "Import\u{2026}";
+                let bw = paint::width(label, style(13.0 * s)) + k(30.0);
+                let y = b.y + k(6.0);
+                let qw = k(420.0).min(b.w).min((b.w - bw - k(12.0)).max(k(200.0)));
+                b.put(R::new(b.x, y, qw, k(36.0)), K::Edit(0, "Search bookmarks".into()), Act::Focus(0));
+                let (bx, by) = if qw + k(12.0) + bw <= b.w { (b.x + qw + k(12.0), y) } else { (b.x, y + k(44.0)) };
+                b.button(bx, by, label, true, Act::Send(json!({"c": "panel", "name": "import"})));
+                b.y = by + k(36.0) + k(14.0);
+                let mark = |b: &mut Build, h: &Value| {
                     let u = st(h, "url");
-                    b.site(&st(h, "title"), &u, String::new(), json!({"c": "bookmark_del", "url": u}));
+                    let right = if self.data["find"] == true { st(h, "folder") } else { String::new() };
+                    b.site(&st(h, "title"), &u, right, json!({"c": "bookmark_del", "url": u}));
+                };
+                let (l, folders) = (self.data["list"].as_array().cloned().unwrap_or_default(), self.data["folders"].as_array().cloned().unwrap_or_default());
+                if self.data["find"] == true {
+                    l.iter().for_each(|h| mark(&mut b, h));
+                } else {
+                    l.iter().filter(|h| h["folder"].is_null()).for_each(|h| mark(&mut b, h));
+                    for x in &folders {
+                        let (name, many, open) = (x[0].as_str().unwrap_or(""), x[1].as_u64().unwrap_or(0) as usize, x[2] == true);
+                        let r = R::new(b.x, b.y, b.w, k(44.0));
+                        let del = R::new(r.right() - k(32.0), r.y + k(9.5), k(25.0), k(25.0));
+                        let inner = format!("{name} / ");
+                        let all: u64 = folders.iter().filter(|x| x[0] == name || x[0].as_str().is_some_and(|f| f.starts_with(&inner))).filter_map(|x| x[1].as_u64()).sum();
+                        let what = format!("Delete the folder \u{201c}{name}\u{201d} with {} bookmark{}?", stats::thousands(all), if all == 1 { "" } else { "s" });
+                        b.put(r, K::Folder(name.into(), many, open), Act::Send(json!({"c": "fold", "folder": name})));
+                        b.put(del, K::X, Act::Ask(what, json!({"c": "folder_del", "folder": name})));
+                        b.y += r.h;
+                        if open {
+                            // its bookmarks a little further in
+                            (b.x, b.w) = (b.x + k(22.0), b.w - k(22.0));
+                            l.iter().filter(|h| h["folder"] == name).for_each(|h| mark(&mut b, h));
+                            (b.x, b.w) = (b.x - k(22.0), b.w + k(22.0));
+                            b.y += k(8.0);
+                        }
+                    }
                 }
-                if list(&self.data) == 0 && !self.data.is_null() {
+                if self.data["any"] == false {
                     empty(&mut b, "No bookmarks yet.");
+                } else if l.is_empty() && self.data["find"] == true {
+                    empty(&mut b, "Nothing found.");
+                } else if self.data["more"] == true {
+                    empty(&mut b, "There are more. Search to find the others.");
                 }
             }
+            "passwords" if !self.data.is_null() => settings::passwords(&mut b, &t, &self.data),
+            "import" if !self.data.is_null() => settings::import(&mut b, &t, &self.data),
             "downloads" => self.build_downloads(&mut b, &t, k, &title, &empty),
             "links" => self.build_links(&mut b, &t, k, &title, find),
             "memory" => {
@@ -1147,6 +1182,20 @@ impl Screen {
                     c.text(sub, R::new(r.x + 8.0 * s, r.y + 29.0 * s, tw, 17.0 * s), style(12.0 * s), t.muted);
                     c.text(right, R::new(end - rw, r.y, rw, r.h), style(11.0 * s), t.muted);
                 }
+                K::Folder(name, many, open) => {
+                    if hot || at || self.hot == Some(i + 1) {
+                        c.round(r, 9.0 * s, t.panel2);
+                    }
+                    if at {
+                        c.frame(r, 9.0 * s, s, t.acc, None);
+                    }
+                    c.icon(if *open { OPEN } else { RIGHT }, R::new(r.x + 4.0 * s, r.y + (r.h - 20.0 * s) / 2.0, 20.0 * s, 20.0 * s), t.muted, None);
+                    let n = stats::thousands(*many as u64);
+                    let nw = paint::width(&n, style(12.0 * s)).ceil() + 2.0;
+                    let end = r.right() - (44.0 * s).round();
+                    c.text(name, R::new(r.x + 30.0 * s, r.y, (end - nw - 42.0 * s - r.x).max(1.0), r.h), style(14.0 * s).semi(), t.text);
+                    c.text(&n, R::new(end - nw, r.y, nw, r.h), style(12.0 * s), t.muted);
+                }
                 K::Ext(name, what, end) => {
                     let w = (end - r.x).max(1.0);
                     c.text(name, R::new(r.x, r.y + 9.0 * s, w, 20.0 * s), style(14.0 * s), t.text);
@@ -1195,9 +1244,27 @@ impl Screen {
 
     // ---------------------------------------------------------------- the keyboard
 
+    /// What the right mouse button offers. (For websites it is put together only now: 500 lines are many.)
+    fn ctx(&self, i: usize) -> Vec<Value> {
+        let e = &self.els[i];
+        let (K::Row { .. }, Act::Send(open), Some(Act::Send(del))) = (&e.k, &e.act, self.els.get(i + 1).map(|x| &x.act)) else { return e.ctx.clone() };
+        let url = &open["url"];
+        let mut v = vec![json!(["Open in new tab", {"c": "open_tab", "url": url}]), json!(["Open in incognito tab", {"c": "open_tab", "url": url, "incog": true}]), json!("-")];
+        let folders = self.data["folders"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if !folders.is_empty() {
+            let at = self.data["list"].as_array().into_iter().flatten().find(|h| h["url"] == *url).and_then(|h| h["folder"].as_str()).unwrap_or("");
+            let to = |n: &str, folder: &str| json!([n, {"c": "bookmark_move", "url": url, "folder": folder}, folder == at]);
+            let mut l = vec![to("No folder", "")];
+            l.extend(folders.iter().take(25).filter_map(|x| x[0].as_str()).map(|x| to(x, x)));
+            v.push(json!(["Move to", l]));
+        }
+        v.push(json!(["Delete", del]));
+        v
+    }
+
     /// To the next thing that can be pressed; `rows`: only lines of a list.
     fn step(&mut self, back: bool, rows: bool) -> bool {
-        let ok = |e: &El| e.works() && (!rows || matches!(e.k, K::Row { .. } | K::Link(..)));
+        let ok = |e: &El| e.works() && (!rows || matches!(e.k, K::Row { .. } | K::Folder(..) | K::Link(..)));
         let n = self.els.len();
         let to = match (self.at, back) {
             (Some(a), true) => (0..a.min(n)).rev().find(|i| ok(&self.els[*i])),
@@ -1507,7 +1574,7 @@ fn key(k: VIRTUAL_KEY, typing: Option<usize>) -> bool {
         }
         VK_DELETE if typing.is_none() => {
             // the x beside the line
-            let a = with(|n| n.at.filter(|i| matches!(n.els.get(*i).map(|e| &e.k), Some(K::Row { .. }))).and_then(|i| n.els.get(i + 1)).map(|e| e.act.clone())).flatten();
+            let a = with(|n| n.at.filter(|i| matches!(n.els.get(*i).map(|e| &e.k), Some(K::Row { .. } | K::Folder(..)))).and_then(|i| n.els.get(i + 1)).map(|e| e.act.clone())).flatten();
             act(a.unwrap_or(Act::None));
         }
         VK_RETURN => {}
@@ -1518,7 +1585,11 @@ fn key(k: VIRTUAL_KEY, typing: Option<usize>) -> bool {
 
 unsafe extern "system" fn edit(h: HWND, m: u32, w: WPARAM, l: LPARAM, id: usize, _: usize) -> LRESULT {
     let changed = || {
-        if id == 0 {
+        if id == 0 && with(|n| matches!(n.name.as_str(), "history" | "bookmarks" | "passwords")) == Some(true) {
+            // the browser looks, so that the whole list is there only once
+            with(|n| (n.scroll, n.at) = (0.0, None));
+            act(Act::Send(json!({"c": "find", "q": text_of(h)})));
+        } else if id == 0 {
             refresh_from_top();
         } else if GetWindowTextLengthW(h) < 2 {
             let _ = InvalidateRect(h, None, true); // (what is said while it is empty)
@@ -1807,7 +1878,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
         }
         WM_RBUTTONUP => {
             // on the x and the buttons too, it is the line or the file that is meant
-            let v = with(|n| n.hit(x, y).and_then(|i| n.els[..=i].iter().rev().find(|e| !matches!(e.k, K::X | K::CardBtn(_)))).map(|e| e.ctx.clone())).flatten().unwrap_or_default();
+            let v = with(|n| n.hit(x, y).and_then(|i| n.els[..=i].iter().rposition(|e| !matches!(e.k, K::X | K::CardBtn(_)))).map(|i| n.ctx(i))).flatten().unwrap_or_default();
             if !v.is_empty() {
                 native::tip("");
                 native::popup(v, None, h);
@@ -1859,6 +1930,7 @@ pub fn dump() -> String {
                 K::CardBtn(t) => ("CardBtn", t.clone()),
                 K::Link(on, a, b, c) => (if *on { "LinkOn" } else { "Link" }, format!("{a} | {b} | {c}")),
                 K::Row { title, sub, right } => ("Row", format!("{title} | {sub} | {right}")),
+                K::Folder(n, m, on) => (if *on { "FolderOpen" } else { "Folder" }, format!("{n} | {m}")),
                 K::X => ("X", String::new()),
                 K::Ext(a, b, _) => ("Ext", format!("{a} | {b}")),
                 K::Bar(_) => ("Bar", String::new()),

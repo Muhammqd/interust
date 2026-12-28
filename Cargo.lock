@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "interust"
-version = "0.25.0"
+version = "0.27.0"
 dependencies = [
  "aws-lc-rs",
  "gif",

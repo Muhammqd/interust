@@ -29,6 +29,8 @@ pub enum Msg<'a> {
     TrPage(&'a str),
     Tr(&'a str),
     Key(&'a str),
+    /// about signing in: what, and more (see page.js)
+    Pw(&'a str, &'a str),
 }
 
 /// `source`: the page's address as the web engine gives it, not as the page says.
@@ -54,6 +56,7 @@ pub fn read<'a>(word: &str, home: &str, source: &str, m: &'a str) -> Option<Msg<
         "trpage" => Msg::TrPage(rest),
         "tr" => Msg::Tr(rest),
         "key" => Msg::Key(rest),
+        "pwask" | "pwbye" | "pwkey" | "pwuser" | "pwtry" | "pwok" | "pwno" if rest.len() < 10_000 => Msg::Pw(kind, rest),
         _ => return None,
     })
 }
@@ -134,11 +137,13 @@ mod tests {
     #[test]
     fn only_with_the_word() {
         let r = |m: &'static str| read("w0rd", "h0me", "https://evil.example/", m);
-        for m in ["key:closetab", "click", "tr:{}", "trpage:x", "vol:ok", "link:[]", "home:[]", "home:wall=", "crx:install", ":key:closetab", "w0r:key:closetab", "w0rdkey:closetab", "", "fs:1", "url:https://bank.example/"] {
+        for m in ["key:closetab", "click", "tr:{}", "trpage:x", "vol:ok", "link:[]", "pwtry:[\"a\",\"b\"]", "pwask:1,1,1,1,1", "home:[]", "home:wall=", "crx:install", ":key:closetab", "w0r:key:closetab", "w0rdkey:closetab", "", "fs:1", "url:https://bank.example/"] {
             assert_eq!(r(m), None, "{m}");
         }
         assert_eq!(r("w0rd:key:closetab"), Some(Msg::Key("closetab")));
         assert_eq!(r("w0rd:tr:{\"q\":[\"a:b\"]}"), Some(Msg::Tr("{\"q\":[\"a:b\"]}")));
+        assert_eq!(r("w0rd:pwtry:[\"a:b\",\"c\"]"), Some(Msg::Pw("pwtry", "[\"a:b\",\"c\"]")));
+        assert_eq!(r("w0rd:pwfill:x"), None);
         assert_eq!(r("w0rd:vol:no"), Some(Msg::Vol(false)));
         assert_eq!(r("home:h0me:wall?"), Some(Msg::Home("wall?")));
         // the page's own word does not open the home page's door, nor does a website install

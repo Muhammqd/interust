@@ -387,6 +387,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                 return LRESULT(b.0 as isize);
             }
         }
+        // the first menu keeps the keyboard: one beside it closes at the click, and nobody would have it then
+        WM_MOUSEACTIVATE if with(|o| o.wins[0].h != h) == Some(true) => return LRESULT(MA_NOACTIVATE as isize),
         WM_ACTIVATE if w.0 as u32 & 0xFFFF == WA_INACTIVE => {
             let other = HWND(l.0 as _);
             let mine = with(|o| o.wins.iter().any(|x| x.h == other));

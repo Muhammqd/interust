@@ -24,6 +24,7 @@ const GOOD: &[&str] = &[
     "klarna.com", "okta.com", "auth0.com", "onelogin.com", "duosecurity.com",
 ];
 
+const SECOND: [&str; 11] = ["co", "com", "org", "net", "gov", "edu", "ac", "gob", "or", "ne", "go"];
 /// Places where every customer has a name of their own in front.
 const SHARED: &[&str] = &[
     "blogspot.com", "github.io", "gitlab.io", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "netlify.app",
@@ -67,6 +68,12 @@ pub fn listed(host: &str) -> bool {
     suffixes(host).any(|d| (lists::AD_DOMAINS.contains(&d) && !lists::NO_DNS_BLOCK.contains(&d)) || in_list(d))
 }
 
+/// Is that a name under which everybody can get one of their own (github.io, co.uk)?
+pub fn shared(host: &str) -> bool {
+    let (a, b) = host.split_once('.').unwrap_or((host, ""));
+    SHARED.contains(&host) || (b.len() == 2 && SECOND.contains(&a))
+}
+
 /// example.co.uk for www.shop.example.co.uk
 pub fn site(host: &str) -> &str {
     let dots: Vec<usize> = host.rmatch_indices('.').map(|x| x.0).collect();
@@ -76,7 +83,7 @@ pub fn site(host: &str) -> &str {
     let two = &host[dots[1] + 1..];
     let (second, last) = two.split_once('.').unwrap_or((two, ""));
     let deep = SHARED.contains(&two)
-        || (last.len() == 2 && ["co", "com", "org", "net", "gov", "edu", "ac", "gob", "or", "ne", "go"].contains(&second));
+        || (last.len() == 2 && SECOND.contains(&second));
     match (deep, dots.get(2)) {
         (false, _) => two,
         (true, Some(d)) => &host[d + 1..],

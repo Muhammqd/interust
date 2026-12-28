@@ -1844,9 +1844,9 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ====================================================================================================
-block-buffer 0.12.3 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
+block-buffer 0.10.4 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
 ----------------------------------------------------------------------------------------------------
-Copyright (c) 2018-2025 The RustCrypto Project Developers
+Copyright (c) 2018-2019 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -1873,9 +1873,9 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ====================================================================================================
-block-buffer 0.10.4 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
+block-buffer 0.12.3 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
 ----------------------------------------------------------------------------------------------------
-Copyright (c) 2018-2019 The RustCrypto Project Developers
+Copyright (c) 2018-2025 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -3726,9 +3726,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ====================================================================================================
-crypto-common 0.1.7 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
+crypto-common 0.2.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
 ----------------------------------------------------------------------------------------------------
-Copyright (c) 2021 RustCrypto Developers
+Copyright (c) 2021-2026 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -3755,9 +3755,9 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ====================================================================================================
-crypto-common 0.2.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
+crypto-common 0.1.7 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
 ----------------------------------------------------------------------------------------------------
-Copyright (c) 2021-2026 RustCrypto Developers
+Copyright (c) 2021 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -4070,9 +4070,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ====================================================================================================
-digest 0.11.3 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
+digest 0.10.7 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
 ----------------------------------------------------------------------------------------------------
-Copyright (c) 2017-2025 RustCrypto Developers
 Copyright (c) 2017 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
@@ -4100,8 +4099,9 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ====================================================================================================
-digest 0.10.7 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
+digest 0.11.3 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
 ----------------------------------------------------------------------------------------------------
+Copyright (c) 2017-2025 RustCrypto Developers
 Copyright (c) 2017 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
@@ -4950,9 +4950,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ====================================================================================================
-getrandom 0.2.17 (MIT OR Apache-2.0) https://github.com/rust-random/getrandom
+getrandom 0.4.4 (MIT OR Apache-2.0) https://github.com/rust-random/getrandom
 ----------------------------------------------------------------------------------------------------
-Copyright (c) 2018-2024 The rust-random Project Developers
+Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -4980,9 +4980,9 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ====================================================================================================
-getrandom 0.4.4 (MIT OR Apache-2.0) https://github.com/rust-random/getrandom
+getrandom 0.2.17 (MIT OR Apache-2.0) https://github.com/rust-random/getrandom
 ----------------------------------------------------------------------------------------------------
-Copyright (c) 2018-2026 The rust-random Project Developers
+Copyright (c) 2018-2024 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any

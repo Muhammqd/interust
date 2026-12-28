@@ -121,6 +121,19 @@ pub fn long_date(day: &str) -> String {
     read(day).map_or(day.to_string(), |(y, m, d)| format!("{} {d}, {y}", MONTHS[m as usize - 1]))
 }
 /// `Dec 23, 14:05`, from seconds since 1970.
+/// 12,345
+pub fn thousands(n: u64) -> String {
+    let t = n.to_string();
+    let mut o = String::new();
+    for (i, c) in t.chars().enumerate() {
+        if i > 0 && (t.len() - i) % 3 == 0 {
+            o.push(',');
+        }
+        o.push(c);
+    }
+    o
+}
+
 pub fn when(t: u64) -> String {
     let (m, d, h, min) = crate::system::local(t);
     format!("{} {d}, {}", &MONTHS[(m.clamp(1, 12) - 1) as usize][..3], crate::system::clock(h, min))
@@ -129,6 +142,10 @@ pub fn when(t: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numbers() {
+        assert_eq!([0, 7, 999, 1000, 12_345, 1_000_000].map(thousands), ["0", "7", "999", "1,000", "12,345", "1,000,000"]);
+    }
     #[test]
     fn days() {
         for n in -800_000..800_000 {

@@ -245,7 +245,8 @@ async fn drive(mut s: Start, global: Arc<Limiter>, mut conns: u32, mut ctl: mpsc
                 let same = v.size == Some(s.size) && (v.resumable == Some(true) || v.state == State::Done);
                 if moving && same {
                     proved = true;
-                    say(json!({"e": "accept", "id": s.id, "op": s.op}));
+                    let whole = v.file.as_ref().filter(|_| v.state == State::Done);
+                    say(json!({"e": "accept", "id": s.id, "op": s.op, "path": whole}));
                 } else if ends
                     || v.size.is_some_and(|n| n != s.size)
                     || moving && v.resumable == Some(false)
@@ -279,6 +280,10 @@ async fn drive(mut s: Start, global: Arc<Limiter>, mut conns: u32, mut ctl: mpsc
         if quiet {
             if delete {
                 remove_parts(&s.path);
+                // finished in the same moment: the browser knows whether the file is to stay
+                if end.state == State::Done {
+                    say(json!({"e": "up", "id": s.id, "state": "done", "path": s.path}));
+                }
             }
             return;
         }

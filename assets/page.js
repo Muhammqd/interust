@@ -262,6 +262,172 @@
     setInterval(function () { if (boost !== 1) { apply(); toFrames(); } }, 1500);
   })();
 
+  // ---- passwords ----
+  // The page only tells where the box for signing in is, and what was typed into it. The browser decides by
+  // the address that the engine reports which passwords belong here, shows them in a list of its own, and
+  // gives one to the page only after the user chose it. Only the page itself, not frames in it.
+  if (isTop && /^https?:$/.test(location.protocol) && window.origin === location.origin) (function () {
+    var D = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value'), at = null, open = false, moved = false, timer = 0;
+    var were = new WeakSet(); // boxes for passwords, also while the page shows what is in them
+    function val(el) { return D.get.call(el); }
+    function isPw(el) { if (el.type === 'password') were.add(el); return were.has(el); }
+    function isText(el) { return el.localName === 'input' && /^(text|email|tel|)$/.test(el.type) && !were.has(el); }
+    function seen(el) {
+      if (!el.isConnected || el.disabled) return false;
+      var r = el.getBoundingClientRect();
+      if (r.width < 8 || r.height < 6 || getComputedStyle(el).visibility !== 'visible') return false;
+      for (var n = el, i = 0; n && n.nodeType === 1 && i < 12; n = n.parentElement, i++) if (+getComputedStyle(n).opacity < 0.1) return false;
+      return true;
+    }
+    function boxes(root) { return [].slice.call(root.querySelectorAll('input')); }
+    var NAME = /user|login|e-?mail|identif|account|phone|\u0628\u0631\u064a\u062f|\u0645\u0633\u062a\u062e\u062f\u0645|\u0647\u0627\u062a\u0641/i;
+    var said = new WeakMap(), have = false; // what the page said, where we changed it
+    function auto(el) { return String((said.has(el) ? said.get(el) : el.getAttribute('autocomplete')) || '').toLowerCase(); }
+    // does it look like a box for a user name?
+    function named(el) {
+      return isText(el) && (el.type === 'email' || /username/.test(auto(el)) || NAME.test([el.name, el.id, el.placeholder, el.getAttribute('aria-label')].join(' ')));
+    }
+    // the form around it, or the nearest part of the page that has a box for a password, and one for the name
+    function around(el) {
+      if (el.form) return boxes(el.form);
+      var n = el, i = 0, l, first = null;
+      for (; n && n.nodeType === 1 && i < 10; n = n.parentElement, i++) {
+        if (!(l = boxes(n)).some(isPw)) continue;
+        if (l.some(function (x) { return first ? named(x) && seen(x) : isText(x) && seen(x); })) return l;
+        first = first || l;
+      }
+      return first || boxes(el.getRootNode());
+    }
+    // which box is for the name and which for the password
+    function look(el) {
+      var l = around(el), pws = l.filter(function (x) { return isPw(x) && seen(x); }), first = pws[0], user = null;
+      l.forEach(function (x) { if (isText(x) && /username/.test(auto(x)) && (!user || seen(x))) user = x; });
+      if (!user && first) l.slice(0, l.indexOf(first)).forEach(function (x) { if (isText(x) && seen(x) && !/one-time|cc-/.test(auto(x))) user = x; });
+      if (!user && !first && isText(el)) user = el;
+      return { user: user, pws: pws, all: l };
+    }
+    function wanted(el) {
+      if (el.localName !== 'input' || el.readOnly || !seen(el)) return false;
+      if (isPw(el)) return !/new-password/.test(auto(el)) && look(el).pws.length < 3;
+      if (!isText(el)) return false;
+      if (/username/.test(auto(el))) return true;
+      var f = look(el);
+      return f.pws.length === 1 ? f.user === el && !/new-password/.test(auto(f.pws[0])) : !f.pws.length && named(el);
+    }
+    function ask(el) {
+      var r = el.getBoundingClientRect();
+      at = el; moved = false;
+      send('pwask:' + r.left + ',' + r.top + ',' + r.width + ',' + r.height + ',' + window.devicePixelRatio);
+    }
+    // There are passwords for this website: then the engine's own list of what was typed before must not
+    // lie on ours.
+    open_('__rbPwHere', function () { have = true; });
+    window.addEventListener('pointerdown', function (e) {
+      var el = e.composedPath()[0];
+      if (!have || !e.isTrusted || !el || el.nodeType !== 1 || said.has(el) || !wanted(el) || !isText(el)) return;
+      said.set(el, el.getAttribute('autocomplete'));
+      el.setAttribute('autocomplete', 'off');
+    }, true);
+    function bye() { if (open) { open = false; send('pwbye'); } }
+    open_('__rbPwList', function (v) { open = !!v; });
+    window.addEventListener('click', function (e) {
+      var el = e.composedPath()[0];
+      if (!e.isTrusted || !el || el.nodeType !== 1) return;
+      if (wanted(el)) ask(el); else bye();
+      if (e.button === 0) pressed(e.composedPath());
+    }, true);
+    window.addEventListener('keydown', function (e) {
+      var el = e.composedPath()[0], k = e.key;
+      if (!e.isTrusted || !el || el.nodeType !== 1 || e.isComposing) return;
+      if (open) {
+        if (k === 'ArrowDown' || k === 'ArrowUp' || k === 'Escape' || (k === 'Enter' && moved)) {
+          e.preventDefault(); e.stopImmediatePropagation();
+          moved = true;
+          send('pwkey:' + k);
+          return;
+        }
+        if (!/^(Shift|Control|Alt|Meta)$/.test(k)) bye();
+      } else if (k === 'ArrowDown' && !e.ctrlKey && !e.shiftKey && !e.altKey && el.localName === 'input' && !el.hasAttribute('list') && wanted(el)) ask(el);
+      if (k === 'Enter' && el.localName === 'input') typed(el);
+    }, true);
+    ['scroll', 'resize', 'blur', 'pagehide', 'wheel'].forEach(function (n) {
+      window.addEventListener(n, function (e) { if (n !== 'blur' || e.target === window || e.target === at) bye(); }, { capture: true, passive: true });
+    });
+
+    // ---- filling in, after the user chose
+    function put(el, v) {
+      if (!el || val(el) === v) return;
+      try { el.focus({ preventScroll: true }); } catch (e) {}
+      D.set.call(el, v);
+      ['input', 'change'].forEach(function (n) {
+        el.dispatchEvent(n === 'input' ? new InputEvent(n, { bubbles: true, composed: true, inputType: 'insertReplacementText' }) : new Event(n, { bubbles: true }));
+      });
+    }
+    open_('__rbPw', function (user, pass) {
+      open = false;
+      var el = at && at.isConnected && seen(at) ? at : null;
+      if (!el) { // from the button in the toolbar
+        var l = boxes(document);
+        el = l.filter(function (x) { return isPw(x) && seen(x); })[0] || l.filter(wanted)[0];
+      }
+      if (!el) return;
+      var f = look(el), old = f.pws.filter(function (x) { return /current-password/.test(auto(x)); })[0];
+      if (f.user && user && seen(f.user) && !f.user.readOnly) put(f.user, user);
+      var pw = isPw(el) ? el : old || (f.pws.length < 3 ? f.pws[0] : null);
+      if (pw && !/new-password/.test(auto(pw))) put(pw, pass);
+      at = null;
+    });
+
+    // ---- what was typed, so that the browser can offer to keep it
+    function anyPw() { return boxes(document).some(function (x) { return isPw(x) && seen(x); }); }
+    // it counts as signed in when the box for the password is gone
+    function watch(el) {
+      clearInterval(timer);
+      var n = 0;
+      timer = setInterval(function () {
+        if (++n > 40) return clearInterval(timer);
+        if (!seen(el) && !anyPw()) { clearInterval(timer); send('pwok'); }
+      }, 500);
+    }
+    function typed(el) {
+      try {
+        var f = look(el), l = f.pws.filter(function (x) { return val(x); }), pw = null;
+        if (l.length === 1) pw = l[0];
+        // a new account or another password: it is typed twice, after the old one
+        else if (l.length > 1 && val(l[l.length - 1]) === val(l[l.length - 2])) pw = l[l.length - 1];
+        else if (l.length === 2 && /current-password/.test(auto(l[0]))) pw = l[1];
+        var user = f.user && val(f.user) || '';
+        if (!user) f.all.forEach(function (x) { if (!user && isText(x) && !seen(x) && (/username/.test(auto(x)) || x.type === 'email' || /^(username|user|login|email|identifier|loginfmt)$/i.test(x.name))) user = val(x); });
+        if (pw) {
+          send('pwtry:' + JSON.stringify([user, val(pw)]));
+          watch(pw);
+        } else if (user && !f.pws.length) send('pwuser:' + user);
+      } catch (x) {}
+    }
+    window.addEventListener('submit', function (e) {
+      if (!e.isTrusted || !e.target.elements) return;
+      var l = boxes(e.target), el = l.filter(isPw)[0] || l.filter(named)[0];
+      if (el) typed(el);
+    }, true);
+    function pressed(path) {
+      for (var i = 0; i < path.length && i < 6; i++) {
+        var b = path[i];
+        if (b.nodeType !== 1 || b.localName === 'a' || b.localName === 'label' || (b.localName === 'input' && !/^(submit|button|image)$/.test(b.type))) return;
+        if (!/^(button|input)$/.test(b.localName) && b.getAttribute('role') !== 'button') continue;
+        // not the eye that shows the password, and not "Forgot password?"
+        var t = (b.localName === 'input' ? val(b) : b.textContent || '').trim();
+        if (b.localName !== 'input' && (t.length < 2 || /show|hide|forg|reset|\u0625\u0638\u0647\u0627\u0631|\u0625\u062e\u0641\u0627\u0621|\u0646\u0633\u064a\u062a/i.test(t))) return;
+        var l = b.form ? boxes(b.form) : null, el = null;
+        if (!l) for (var n = b, j = 0; n && n.nodeType === 1 && j < 8 && !el; n = n.parentElement, j++) el = boxes(n).filter(function (x) { return seen(x) && val(x) && (isPw(x) || wanted(x)); }).sort(function (x, y) { return isPw(y) - isPw(x); })[0];
+        else el = l.filter(function (x) { return isPw(x) && val(x); })[0] || l.filter(function (x) { return val(x) && wanted(x); })[0];
+        if (el) typed(el);
+        return;
+      }
+    }
+    // The next page after signing in: is there a box for a password again? Then it did not work.
+    open_('__rbPwSee', function () { setTimeout(function () { send(anyPw() ? 'pwno' : 'pwok'); }, 900); });
+  })();
+
   // ---- Chrome Web Store: an install button of our own (the store's is for Chrome only) ----
   if (isTop && host === 'chromewebstore.google.com') {
     var addBtn = null;

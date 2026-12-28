@@ -1,3 +1,19 @@
+0.27.0
+- Interust saves passwords now. After you sign in to a website it asks "Save the password?". The next time, click the box for signing in and choose your account. A key in the toolbar does the same.
+- Bring your passwords over from Chrome, Edge, Brave, Opera or Firefox: export them there into a file, then Settings, Import from another browser, Choose file. Interust offers to delete that file afterwards.
+- A new page, Passwords (three dots): see, search, copy, delete and export them. Windows asks for your PIN, finger or face before one can be seen. The passwords are kept only on this computer, in a file that Windows locks for your account.
+- With many tabs open, scrolled tabs no longer slide under the plus and the incognito sign.
+
+0.26.1
+- Downloads no longer hang: the bar moves until the end, and a finished file always says "Done". The web engine of Windows sometimes stops telling about a download, so Interust now checks the file by itself.
+- When a file came so quickly that it was downloaded twice, the second copy is deleted.
+
+0.26.0
+- Bring your bookmarks and history over from Chrome, Edge, Brave, Opera, Firefox and others: Settings, Import from another browser. The welcome page has it, too. Nothing is changed in the other browser, and Undo takes it back.
+- Bookmarks can be in folders now. Right-click a bookmark to move it.
+- Search your bookmarks. The search in the history now finds all pages that are kept, not only the last 500.
+- The keyboard works again right after you click something in a menu that opens beside another one.
+
 0.25.0
 - Make the home page your own: press Customize, then drag the name, the search box, the sites and the buttons to wherever you want them. Take away what you do not need, and bring it back later.
 - Write your own texts on the home page, in any size and colour, and change the name at the top.

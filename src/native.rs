@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::form;
 use crate::homelook::{self, Place};
+use crate::fillbox;
 use crate::menu;
 use crate::paint::{self, hex, mix, style, Canvas, Rgb, Style, R};
 use crate::pics;
@@ -37,6 +38,8 @@ const FORWARD: &str = "M5 12H19M13 6 19 12 13 18";
 const RELOAD: &str = "M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z";
 const STAR: &str = "M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z";
 const UP: &str = "M6 15.5 12 8.5 18 15.5z";
+/// a key
+pub const KEY: &str = "M12.65 10C11.83 7.67 9.61 6 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6c2.61 0 4.83-1.67 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z";
 const DOWN: &str = "M6 8.5 12 15.5 18 8.5z";
 const SOUND: &str = "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z";
 const CROSS: &str = "M7 7 17 17M17 7 7 17";
@@ -95,6 +98,12 @@ enum Part {
     Home,
     Shelf,
 }
+impl What {
+    /// Is it in the strip of tabs, which can be scrolled?
+    fn of_tabs(&self) -> bool {
+        matches!(self, What::Tab(_) | What::TabClose(_) | What::TabGroup(_) | What::Head(_) | What::HeadClose(_))
+    }
+}
 
 #[derive(Clone, PartialEq, Debug)]
 enum What {
@@ -125,6 +134,12 @@ enum What {
     PopAlways,
     UpdNow,
     UpdLater,
+    /// the saved passwords of this website
+    PwKey,
+    /// "Save password?"
+    PwYes,
+    PwNever,
+    PwNo,
     Strip,
     Site(usize),
     /// the x of a site while the home page is changed
@@ -209,6 +224,9 @@ struct Flags {
     menu: bool,
     pinned: bool,
     can_pin: bool,
+    /// how many passwords there are for this website, and the question "Save password?": user, website, change
+    pw: u64,
+    pw_ask: Option<(String, String, bool)>,
     dl_active: bool,
     after: i64,
     limit: u64,
@@ -270,6 +288,8 @@ struct Native {
     vol_open: bool,
     vol_drag: bool,
     vol_at: Instant,
+    /// the menu below the three dots has little room
+    tight: bool,
     pop: Option<(Value, Instant, u64)>,
     upd: Option<(String, String)>,
     upd_later: String,
@@ -393,7 +413,7 @@ pub fn start(me: isize, send: impl Fn(String) + 'static) {
                 look: Look { w: 0, h: 0, scale: 0.0, full: false, note: false, mini: false, menu: false, setup: false, shelf: false, home: false },
                 t: Theme::default(), tabs: Vec::new(), groups: Vec::new(), f: Flags { zoom: 100, vol: 100, ..Default::default() },
                 mem: 0, items: Default::default(), hot: None, down: None, scroll: 0.0, scroll_max: 0.0, front: (0.0, 0.0),
-                vol_open: false, vol_drag: false, vol_at: Instant::now(), pop: None, upd: None, upd_later: String::new(), fs_note: String::new(),
+                vol_open: false, vol_drag: false, vol_at: Instant::now(), tight: false, pop: None, upd: None, upd_later: String::new(), fs_note: String::new(),
                 cards: Vec::new(), cards_n: 0, power: None, sites: Vec::new(), sites_raw: Value::Null, wall: None, wall_fit: None, film: None, dim: 0.3,
                 home_scroll: 0.0, home_h: 0.0, editing: false, drag: None, own: Default::default(), grid: Vec::new(), incog_r: None, bar_at: None, undo: false, edit_no: 0, home_err: String::new(), home_note: String::new(), font: HFONT::default(), font_q: HFONT::default(), brush: HBRUSH::default(), brush_q: HBRUSH::default(),
                 leave: None, was: HWND::default(), unk: 0,
@@ -851,6 +871,8 @@ impl Native {
             menu: v["menu"] == true,
             pinned: v["pinned"] == true,
             can_pin: v["can_pin"] == true,
+            pw: v["pw"].as_u64().unwrap_or(0),
+            pw_ask: v["pw_ask"][0].as_str().map(|u| (u.to_string(), v["pw_ask"][1].as_str().unwrap_or("").to_string(), v["pw_ask"][2] == true)),
             dl_active: v["dl_active"].as_u64().unwrap_or(0) > 0,
             after: v["after"].as_i64().unwrap_or(0),
             limit: st["ram_limit_mb"].as_u64().unwrap_or(0),
@@ -1025,7 +1047,7 @@ impl Native {
         self.front = front;
         // what has been scrolled away cannot be clicked
         for i in v.iter_mut() {
-            if matches!(i.what, What::Tab(_) | What::TabClose(_) | What::TabGroup(_) | What::Head(_) | What::HeadClose(_)) {
+            if i.what.of_tabs() {
                 let (a, b) = (i.r.x.max(x0 - 0.5), i.r.right().min(x1 + 0.5));
                 if b <= a {
                     i.r = R::default();
@@ -1100,7 +1122,16 @@ impl Native {
         // a note, with its buttons
         let st = style(13.0 * s);
         let small = self.look.w as f32 / s < 900.0;
-        if let Some((p, _, _)) = &self.pop {
+        if let Some(p) = &self.f.pw_ask {
+            let r = from_right(28.0 * s);
+            put(R::new(r.x, r.y + 3.0 * s, r.w, 28.0 * s), What::PwNo, json!({"c": "pw_no"}), "Not now");
+            if !p.2 && !small {
+                let r = from_right(paint::width("Never here", st) + 20.0 * s);
+                put(R::new(r.x, r.y + 3.0 * s, r.w, 28.0 * s), What::PwNever, json!({"c": "pw_never"}), &format!("Do not ask again on {}", p.1));
+            }
+            let r = from_right(paint::width(if p.2 { "Change" } else { "Save" }, st) + 24.0 * s);
+            put(R::new(r.x, r.y + 3.0 * s, r.w, 28.0 * s), What::PwYes, json!({"c": "pw_save"}), &format!("Interust fills it in on {} when you want it to", p.1));
+        } else if let Some((p, _, _)) = &self.pop {
             if p["from"].as_str().is_some_and(|f| !f.is_empty()) && !small {
                 let r = from_right(paint::width("Always allow here", st) + 20.0 * s);
                 put(R::new(r.x, r.y + 3.0 * s, r.w, 28.0 * s), What::PopAlways, json!({"c": "popup_open", "always": true}), &format!("Never block popups on {}", p["from"].as_str().unwrap_or("")));
@@ -1114,13 +1145,16 @@ impl Native {
             let r = from_right(paint::width("Restart now", st) + 20.0 * s);
             put(R::new(r.x, r.y + 3.0 * s, r.w, 28.0 * s), What::UpdNow, json!({"c": "restart"}), "");
         }
-        let note_w = self.note().map_or(0.0, |t| paint::width(&t, st).min(230.0 * s) + g);
+        let note_w = self.note().map_or(0.0, |t| paint::width(&t, st).min(self.note_most()) + g);
         // what stands behind the address
         let vol_on = self.vol_open || self.f.vol > 100;
         let mut behind: Vec<(f32, What, Value, String)> = vec![
             (34.0 * s, What::Shield, json!({"c": "shield_site"}), if self.f.shield { "Shields are ON for this site (click to turn off)" } else { "Shields are OFF for this site (click to turn on)" }.into()),
             (34.0 * s, What::Star, json!({"c": "bookmark_toggle"}), "Bookmark this page (Ctrl+D)".into()),
         ];
+        if self.f.pw > 0 {
+            behind.push((34.0 * s, What::PwKey, json!({"c": "pw_menu"}), "Saved passwords for this website".into()));
+        }
         if self.f.zoom != 100 && self.f.zoom != 0 {
             behind.push((paint::width(&format!("{}%", self.f.zoom), style(12.0 * s).bold()) + 20.0 * s, What::Zoom, json!({"c": "key", "k": "zoomreset"}), "Page zoom - click to reset (Ctrl+0)".into()));
         }
@@ -1145,7 +1179,16 @@ impl Native {
         }
     }
 
+    /// How wide the note may be. (A question about a password has to say whose it is.)
+    fn note_most(&self) -> f32 {
+        let w = self.look.w as f32;
+        if self.f.pw_ask.is_some() { (w * 0.3).clamp(150.0 * self.look.scale, 360.0 * self.look.scale) } else { 230.0 * self.look.scale }
+    }
     fn note(&self) -> Option<String> {
+        if let Some((user, site, change)) = &self.f.pw_ask {
+            let who = if user.is_empty() { site } else { user };
+            return Some(if *change { format!("Change the saved password of {who}?") } else { format!("Save the password of {who}?") });
+        }
         if let Some((p, _, _)) = &self.pop {
             return Some(format!("{}{}", if p["popup"] == true { "Popup blocked: " } else { "Redirect blocked: " }, p["to"].as_str().unwrap_or("")));
         }
@@ -1161,12 +1204,12 @@ impl Native {
 
     fn arrange_menu(&mut self, v: &mut Vec<Item>) {
         let s = self.look.scale;
-        let st = style(13.0 * s);
         let pin = if self.f.pinned { "On the home page" } else { "Add to home page" };
         let list = [
             (What::Menu("bookmarks", "Bookmarks"), "Bookmarks", "Ctrl+B"),
             (What::Menu("history", "History"), "History", "Ctrl+H"),
             (What::Menu("downloads", "Downloads"), "Downloads", "Ctrl+J"),
+            (What::Menu("passwords", "Passwords"), "Passwords", ""),
             (What::Menu("extensions", "Extensions"), "Extensions", ""),
             (What::Menu("settings", "Settings"), "Settings", "Ctrl+,"),
             (What::Pin, pin, ""),
@@ -1176,9 +1219,16 @@ impl Native {
             What::Menu("downloads", _) => self.f.dl_active,
             _ => false,
         };
-        let ws: Vec<f32> = list.iter().map(|(w, t, _)| paint::width(t, st) + 24.0 * s + if dot(w) { 16.0 * s } else { 0.0 }).collect();
-        let all: f32 = ws.iter().sum::<f32>() + 4.0 * s * 5.0 + 8.0 * s;
         let w = self.look.w as f32;
+        let wide = |size: f32, pad: f32| -> Vec<f32> { list.iter().map(|(w, t, _)| paint::width(t, style(size * s)) + 2.0 * pad * s + if dot(w) { 16.0 * s } else { 0.0 }).collect() };
+        let mut ws = wide(13.0, 12.0);
+        let mut gap = 4.0 * s;
+        // in the smallest windows a little closer together
+        self.tight = ws.iter().sum::<f32>() + 52.0 * s > w;
+        if self.tight {
+            (ws, gap) = (wide(12.0, 7.0), 1.0 * s);
+        }
+        let all: f32 = ws.iter().sum::<f32>() + gap * 6.0 + 8.0 * s;
         let mut x = if w / s <= 800.0 { 10.0 * s } else { w - 10.0 * s - all };
         for ((what, _, tip), bw) in list.into_iter().zip(ws) {
             let cmd = match &what {
@@ -1192,7 +1242,7 @@ impl Native {
                 x += 8.0 * s;
             }
             v.push(Item { r: R::new(x, 96.0 * s, bw, 34.0 * s), what, cmd, tip: tip.into(), mid: Value::Null, ctx: Vec::new() });
-            x += bw + 4.0 * s;
+            x += bw + gap;
         }
     }
 
@@ -1284,7 +1334,9 @@ impl Native {
             // the uppermost; words are only in the way while they can be moved
             return self.items[1].iter().rposition(|i| i.r.has(x, y) && (self.editing || !matches!(i.what, What::Title | What::Words(_))));
         }
-        self.items[p as usize].iter().position(|i| i.r.has(x, y))
+        // (of a tab that goes on beyond the edge only the part that is seen)
+        let seen = x >= self.sc(8.0) && x <= self.tabs_end();
+        self.items[p as usize].iter().position(|i| i.r.has(x, y) && (seen || !i.what.of_tabs()))
     }
 
     fn hover(&mut self, p: Part, x: f32, y: f32) {
@@ -1526,15 +1578,21 @@ impl Native {
             }
         }
         // from the last to the first: buttons lie on their tab
-        for i in self.items[0].iter().rev() {
+        for i in self.items[0].iter().rev().filter(|i| i.what.of_tabs()) {
             self.draw_item(c, i);
         }
         if self.scroll_max > 0.0 {
-            // the ends of tabs that go on beyond the edge
-            c.fill(R::new(0.0, 0.0, 8.0 * s, 42.0 * s), t.bg);
+            // the ends of tabs that go on beyond the edge; everything else comes above that
+            for r in [R::new(0.0, 0.0, 8.0 * s, 42.0 * s), R::new(self.tabs_end(), 0.0, w - self.tabs_end(), 42.0 * s)] {
+                c.above(r);
+                c.fill(r, t.bg);
+            }
         }
-        if let (Some(n), Some(first)) = (self.note(), self.items[0].iter().filter(|i| matches!(i.what, What::PopOpen | What::UpdNow)).map(|i| i.r).next()) {
-            let nw = paint::width(&n, style(13.0 * s)).min(230.0 * s);
+        for i in self.items[0].iter().rev().filter(|i| !i.what.of_tabs()) {
+            self.draw_item(c, i);
+        }
+        if let (Some(n), Some(first)) = (self.note(), self.items[0].iter().filter(|i| matches!(i.what, What::PwYes | What::PopOpen | What::UpdNow)).map(|i| i.r).next()) {
+            let nw = paint::width(&n, style(13.0 * s)).min(self.note_most());
             c.text(&n, R::new(first.x - 6.0 * s - nw, first.y, nw, first.h), style(13.0 * s), t.muted);
         }
         if self.f.incog && !l.setup {
@@ -1671,9 +1729,10 @@ impl Native {
                     c.round(r, 9.0 * s, t.panel2);
                 }
                 let dot = (*p == "settings" && self.f.restart) || (*p == "downloads" && self.f.dl_active);
-                c.text(label, R::new(r.x + 12.0 * s, r.y, r.w, r.h), style(13.0 * s), if self.f.panel == *p { t.acc } else { t.text });
+                let (size, pad) = if self.tight { (12.0, 7.0) } else { (13.0, 12.0) };
+                c.text(label, R::new(r.x + pad * s, r.y, r.w, r.h), style(size * s), if self.f.panel == *p { t.acc } else { t.text });
                 if dot {
-                    c.round(R::new(r.right() - 20.0 * s, r.y + r.h / 2.0 - 4.0 * s, 8.0 * s, 8.0 * s), 4.0 * s, red(t));
+                    c.round(R::new(r.right() - (pad + 8.0) * s, r.y + r.h / 2.0 - 4.0 * s, 8.0 * s, 8.0 * s), 4.0 * s, red(t));
                 }
             }
             What::Pin => {
@@ -1681,10 +1740,26 @@ impl Native {
                 if hot && !off {
                     c.round(r, 9.0 * s, t.panel2);
                 }
-                c.text(if self.f.pinned { "On the home page" } else { "Add to home page" }, r, style(13.0 * s).center(), if off { mix(t.text, t.panel, 0.55) } else { t.text });
+                c.text(if self.f.pinned { "On the home page" } else { "Add to home page" }, r, style(if self.tight { 12.0 } else { 13.0 } * s).center(), if off { mix(t.text, t.panel, 0.55) } else { t.text });
             }
-            What::PopOpen | What::PopAlways | What::UpdNow | What::UpdLater => {
+            What::PwKey => {
+                back(c);
+                c.icon(KEY, mid(18.0), if hot { t.text } else { t.acc }, None);
+            }
+            What::PwNo => {
+                back(c);
+                c.icon(CROSS, mid(14.0), fore, Some(2.0));
+            }
+            What::PwYes => {
+                c.round(r, 8.0 * s, t.acc);
+                if hot {
+                    c.frame(r, 8.0 * s, s, t.text, None);
+                }
+                c.text(if self.f.pw_ask.as_ref().is_some_and(|p| p.2) { "Change" } else { "Save" }, r, style(13.0 * s).semi().center(), t.acct);
+            }
+            What::PopOpen | What::PopAlways | What::UpdNow | What::UpdLater | What::PwNever => {
                 let label = match i.what {
+                    What::PwNever => "Never here",
                     What::PopOpen => "Open",
                     What::PopAlways => "Always allow here",
                     What::UpdNow => "Restart now",
@@ -1805,6 +1880,8 @@ pub fn card_text(x: &Value, sched: Option<i64>) -> String {
         "waiting" => format!("Connection lost, trying again \u{b7} {amount}"),
         "failed" if x["new_link"] == true && !note.starts_with("Start") && !note.starts_with("That") => "Link expired or refused".into(),
         "failed" => if note.is_empty() { "Download failed".into() } else { note.into() },
+        // all is there; Windows and the web engine look it over
+        _ if known && got >= total => format!("{} \u{b7} Finishing\u{2026}", fs(total)),
         _ => {
             let mut t = amount;
             if speed > 0.0 {
@@ -2136,6 +2213,23 @@ pub fn popup(items: Vec<Value>, at: Option<POINT>, back: HWND) {
     let mut p = POINT::default();
     let _ = unsafe { GetCursorPos(&mut p) };
     run(vec![Do::Menu(items, None, at.unwrap_or(p), back)]);
+}
+
+/// The saved users of a website, below a box in the page. `r`: its place in the window.
+pub fn fill_list(r: R, rows: Vec<(String, String)>) {
+    let Some((me, t, s, send)) = with(|n| (n.me, n.t.clone(), n.look.scale, n.send.clone())) else { return };
+    let mut z = POINT::default();
+    let _ = unsafe { ClientToScreen(me, &mut z) };
+    fillbox::open(me, R::new(r.x + z.x as f32, r.y + z.y as f32, r.w, r.h), rows, t, s, send);
+}
+/// A menu below the key in the toolbar.
+pub fn menu_below_key(items: Vec<Value>) {
+    let p = with(|n| n.items[0].iter().find(|i| i.what == What::PwKey).map(|i| (n.bar, i.r, n.look.scale))).flatten().map(|(h, r, s)| {
+        let mut p = POINT { x: r.x as i32, y: (r.bottom() + 4.0 * s) as i32 };
+        let _ = unsafe { ClientToScreen(h, &mut p) };
+        p
+    });
+    popup(items, p, HWND::default());
 }
 
 /// Explains what the mouse is on; "": nothing any more.
