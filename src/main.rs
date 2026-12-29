@@ -13,6 +13,8 @@ mod form;
 mod frame;
 mod maker;
 mod front;
+mod guess;
+mod guesslist;
 mod homelook;
 mod homepage;
 mod import;
@@ -134,6 +136,8 @@ struct Settings {
     block_popups: bool,
     /// offer to save passwords, and fill them in
     pw_on: bool,
+    /// suggestions while typing an address
+    suggest: bool,
     auto_update: bool,
     /// Microsoft SmartScreen: warnings about fake and harmful sites and downloads
     safe_sites: bool,
@@ -212,6 +216,7 @@ impl Default for Settings {
             clear_cookies_on_exit: false,
             block_popups: true,
             pw_on: true,
+            suggest: true,
             auto_update: true,
             safe_sites: true,
             wallpaper: false,
@@ -2406,6 +2411,44 @@ impl Browser {
         }
     }
 
+    /// Shows what fits to `q` from the history, the bookmarks and the home page.
+    fn guess(&self, q: &str) {
+        let typed = q.trim();
+        if !self.settings.suggest || typed.is_empty() {
+            return;
+        }
+        use guess::Kind::*;
+        let pages = self.history.iter().map(|h| (h.url.as_str(), h.title.as_str(), h.time, Seen));
+        let pages = pages.chain(self.home.iter().map(|h| (h.url.as_str(), h.name.as_str(), 0, Home)));
+        let pages = pages.chain(self.bookmarks.iter().map(|b| (b.url.as_str(), b.title.as_str(), 0, Mark)));
+        let engine = ENGINES[self.settings.engine.min(3)];
+        let to = normalize(typed, engine.1);
+        let mut rows = vec![if to.starts_with(engine.1) && !bridge::may_open(typed) {
+            json!({"go": q, "text": typed, "more": format!("Search with {}", engine.0), "kind": "find"})
+        } else {
+            json!({"go": q, "text": guess::bare(&to), "kind": "go"})
+        }];
+        let short = |s: &str| s.chars().take(200).collect::<String>();
+        for g in guess::best(typed, pages, now()) {
+            let at = guess::bare(&g.url);
+            if at == guess::bare(&to) {
+                // that is what was typed
+                if rows[0]["kind"] == "go" {
+                    rows[0]["more"] = json!(short(&g.title));
+                }
+                continue;
+            }
+            let kind = match g.kind {
+                Seen => "seen",
+                Home => "home",
+                Mark => "mark",
+            };
+            let (text, more) = if g.title.is_empty() { (at, "") } else { (g.title.as_str(), at) };
+            rows.push(json!({"go": g.url, "text": short(text), "more": short(more), "kind": kind, "seen": g.seen}));
+        }
+        native::guesses(q, &json!(rows));
+    }
+
     fn navigate(&mut self, url: &str) {
         if self.active >= self.tabs.len() {
             return;
@@ -2560,6 +2603,15 @@ impl Browser {
                 save_json("settings.json", &self.settings);
                 self.close_panel();
                 self.push_state();
+            }
+            // something is typed into the address bar or the search box of the home page
+            "guess" => self.guess(&s("q")),
+            "guess_del" => {
+                let u = s("url");
+                self.history.retain(|h| guess::bare(&h.url) != guess::bare(&u));
+                self.data_dirty = true;
+                self.push_lists();
+                self.guess(&native::guess_text());
             }
             "nav" => {
                 let q = s("q");
@@ -4101,6 +4153,7 @@ impl Browser {
                 "wall_fps" => s.wall_fps = n.filter(|n| [0, 60, 24, 15].contains(n)).unwrap_or(0) as u8,
                 "wall_dim" => s.wall_dim = n.unwrap_or(30).min(90) as u8,
                 "safe_sites" => s.safe_sites = b.unwrap_or(s.safe_sites),
+                "suggest" => s.suggest = b.unwrap_or(s.suggest),
                 "auto_update" => s.auto_update = b.unwrap_or(s.auto_update),
                 "pw_on" => s.pw_on = b.unwrap_or(s.pw_on),
                 "block_popups" => s.block_popups = b.unwrap_or(s.block_popups),

@@ -23,6 +23,7 @@ The number in the toolbar always shows how much memory Interust uses. You can se
 - **Downloads fast.** Big files come in several parts at once, and go on after a lost connection or a restart.
 - **Translates pages** into 16 languages, among them Arabic and Kurdish.
 - **Makes quiet videos louder** with a volume boost.
+- **Suggests pages while you type**, from your own history and bookmarks. What you type is sent to nobody before you press Enter.
 - **Takes your bookmarks and history along.** One click copies them from Chrome, Edge, Brave, Opera, Firefox and others.
 - **Saves your passwords.** It asks after you sign in, and fills them in only on the website they belong to, when you choose to. They stay on your computer, locked by Windows. You can import them from other browsers.
 - **Can be your default browser.** Links in other programs then open in Interust. The button for it is in Settings.

@@ -246,6 +246,7 @@ pub fn settings(b: &mut Build, t: &Theme, v: &Value, restart: bool, default: Opt
 
     p.sec("General");
     p.row("Search engine", "Used by the address bar and the new tab page", vec![p.numbers("engine", &[(0, "DuckDuckGo"), (1, "Google"), (2, "Bing"), (3, "Brave Search")], false)]);
+    p.row("Suggestions while you type", "Shows pages from your history, your bookmarks and the home page below the address bar. They come from this computer; what you type is sent to nobody until you press Enter", vec![p.toggle("suggest")]);
     let what = match default {
         Some(true) => "Interust is your default browser: links in other programs open here",
         Some(false) => "Links in other programs open in another browser. The button opens the Windows settings, where you choose Interust",

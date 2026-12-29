@@ -468,3 +468,10 @@ His report: Interust-Setup.exe (9.6 MB) from GitHub was complete in the folder, 
 - A tab that is closed while a file comes through it lives on hidden (`retire`).
 - A page must be watched before it opens its first address: `make_webview` opens it with `Line::go` after `Fetch.enable` when there is a limit.
 - Tests with a REAL Chromium: /tmp/st (srv.py: website for browsers only; relay.js: Chromium behind the test build; line.rs), w9.py, w10.py, w11.py. Any later change here must be tested this way, not with a stand-in.
+
+## Version 0.28.0: suggestions in the address bar
+- `guess.rs` (pure, with unit tests): `best(typed, pages, now)` ranks history, home page sites and bookmarks. Every word has to fit (beginning of the address > of a word in the host > of the title > in the middle, the last only from three letters on). Then visits, how fresh, bookmark/home page, front page. A website whose host begins with the one typed word gets a row of its own even if only its sub-pages were visited. At most three rows of one host first. Addresses with a user name in them never show. Nothing is kept: about 4 ms for 5,000 entries, optimized.
+- `guesslist.rs`: the window below the box (same way as fillbox.rs, never takes the keyboard). `native.rs`: `typed` asks after each change of the text (`{"c":"guess"}`), main.rs `guess` answers with `native::guesses`; an answer counts only while exactly that text is still wanted (`Native::guess`), so a late one cannot open the list after Enter.
+- On purpose: Enter alone always does what was typed; nothing is filled into the box by itself. No suggestions from a search engine, because that would send every letter to it.
+- Row 0 is what was typed. If nothing else fits, there is no list. The cross and Shift+Delete send `guess_del` (all visits of that page).
+- Test: /tmp/nt/q1.py.

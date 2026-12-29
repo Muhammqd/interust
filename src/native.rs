@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::form;
 use crate::homelook::{self, Place};
 use crate::fillbox;
+use crate::guesslist;
 use crate::menu;
 use crate::values;
 use crate::paint::{self, hex, mix, style, Canvas, Rgb, Style, R};
@@ -37,13 +38,13 @@ const DOTS: &str = "M10 6c0-1.1.9-2 2-2s2 .9 2 2-.9 2-2 2-2-.9-2-2zM10 12c0-1.1.
 const BACK: &str = "M19 12H5M11 6 5 12 11 18";
 const FORWARD: &str = "M5 12H19M13 6 19 12 13 18";
 const RELOAD: &str = "M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z";
-const STAR: &str = "M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z";
+pub const STAR: &str = "M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z";
 const UP: &str = "M6 15.5 12 8.5 18 15.5z";
 /// a key
 pub const KEY: &str = "M12.65 10C11.83 7.67 9.61 6 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6c2.61 0 4.83-1.67 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z";
 const DOWN: &str = "M6 8.5 12 15.5 18 8.5z";
 const SOUND: &str = "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z";
-const CROSS: &str = "M7 7 17 17M17 7 7 17";
+pub const CROSS: &str = "M7 7 17 17M17 7 7 17";
 const DASH: &str = "M6 12H18";
 const SQUARE: &str = "M7 7H17V17H7Z";
 const LINES: &str = "M5 5H19V19H5ZM5 9.7H19M5 14.3H19";
@@ -332,6 +333,8 @@ struct Native {
     leave: Option<Part>,
     /// the box that had the keyboard when another program came to the front
     was: HWND,
+    /// what the suggestions were asked for: the box, and what was typed there
+    guess: Option<(HWND, String)>,
     unk: u32,
 }
 thread_local! {
@@ -417,7 +420,7 @@ pub fn start(me: isize, send: impl Fn(String) + 'static) {
                 vol_open: false, vol_drag: false, vol_at: Instant::now(), tight: false, pop: None, upd: None, upd_later: String::new(), fs_note: String::new(),
                 cards: Vec::new(), cards_n: 0, power: None, sites: Vec::new(), sites_raw: Value::Null, wall: None, wall_fit: None, film: None, dim: 0.3,
                 home_scroll: 0.0, home_h: 0.0, editing: false, drag: None, own: Default::default(), grid: Vec::new(), incog_r: None, bar_at: None, undo: false, edit_no: 0, home_err: String::new(), home_note: String::new(), font: HFONT::default(), font_q: HFONT::default(), brush: HBRUSH::default(), brush_q: HBRUSH::default(),
-                leave: None, was: HWND::default(), unk: 0,
+                leave: None, was: HWND::default(), guess: None, unk: 0,
             })
         });
     }
@@ -425,7 +428,11 @@ pub fn start(me: isize, send: impl Fn(String) + 'static) {
 
 /// What is new: `name` says of what.
 pub fn call(name: &str, v: &Value) {
+    let tab = with(|n| n.f.active);
     let todo = with(|n| n.call(name, v)).unwrap_or_default();
+    if tab != with(|n| n.f.active) {
+        guess_end();
+    }
     run(todo);
 }
 
@@ -540,6 +547,9 @@ pub fn layout(l: Look) {
     }) else {
         return;
     };
+    if old != l {
+        guess_end();
+    }
     let Some((bar, home, shelf, url, q, f, fq)) = with(|n| (n.bar, n.home, n.shelf, n.url, n.q, n.font, n.font_q)) else { return };
     let (t, b) = (top(&l), bottom(&l));
     unsafe {
@@ -2149,7 +2159,86 @@ fn edit_cmd(m: &str) -> bool {
     true
 }
 
+/// Asks for suggestions if the text of the box is a new one. `was`: what it said before.
+fn typed(h: HWND, was: &str) {
+    let t = menu::text_of(h);
+    if t == was {
+        return;
+    }
+    if with(|n| n.guess.as_ref().is_some_and(|g| g.0 == h && g.1 == t)) == Some(true) {
+        return guesslist::first();
+    }
+    if t.trim().is_empty() {
+        return guess_end();
+    }
+    with(|n| n.guess = Some((h, t.clone())));
+    run(vec![Do::Send(json!({"c": "guess", "q": t}))]);
+}
+/// The answer to it. `rows`: what was typed, and the pages that fit.
+pub fn guesses(q: &str, rows: &Value) {
+    let rows: Vec<_> = rows.as_array().into_iter().flatten().map(guesslist::Row::read).collect();
+    let got = with(|n| {
+        let h = n.guess.as_ref().filter(|g| g.1 == q && unsafe { GetFocus() } == g.0)?.0;
+        let (p, what, own) = if h == n.url { (0, What::Url, n.bar) } else { (1, What::Search, n.home) };
+        let r = n.items[p].iter().find(|i| i.what == what)?.r;
+        let mut z = POINT::default();
+        let _ = unsafe { ClientToScreen(own, &mut z) };
+        Some((n.me, R::new(r.x + z.x as f32, r.y + z.y as f32, r.w, r.h), n.t.clone(), n.look.scale, n.send.clone()))
+    });
+    let Some((me, r, t, s, send)) = got.flatten() else { return };
+    if rows.len() < 2 {
+        return guesslist::close(); // nothing but what was typed
+    }
+    hide_tip();
+    guesslist::show(me, r, rows, t, s, send);
+}
+/// What is typed just now.
+pub fn guess_text() -> String {
+    with(|n| n.guess.clone()).flatten().map(|g| g.1).unwrap_or_default()
+}
+/// No suggestions any more, also none that are still on their way.
+pub fn guess_end() {
+    with(|n| n.guess = None);
+    guesslist::close();
+}
+/// Puts it into the box, with the caret at the end.
+unsafe fn fill(h: HWND, t: &str) {
+    let _ = SetWindowTextW(h, &HSTRING::from(t));
+    let n = t.encode_utf16().count();
+    SendMessageW(h, EM_SETSEL, WPARAM(n), LPARAM(n as isize));
+    SendMessageW(h, EM_SCROLLCARET_, WPARAM(0), LPARAM(0));
+}
+/// The keys that belong to the list while it is open.
+unsafe fn guess_key(h: HWND, k: VIRTUAL_KEY) -> bool {
+    if !guesslist::is_open() {
+        return false;
+    }
+    match k {
+        VK_DOWN | VK_UP if !down(VK_MENU) => {
+            if let Some(t) = guesslist::step(if k == VK_DOWN { 1 } else { -1 }) {
+                fill(h, &t);
+            }
+        }
+        VK_ESCAPE => {
+            if let Some(t) = with(|n| n.guess.take()).flatten().map(|g| g.1).filter(|t| *t != menu::text_of(h)) {
+                fill(h, &t);
+            }
+            guess_end();
+        }
+        VK_DELETE if down(VK_SHIFT) => {
+            let Some(u) = guesslist::chosen_seen() else { return false };
+            if let Some(t) = with(|n| n.guess.clone()).flatten() {
+                fill(h, &t.1);
+            }
+            run(vec![Do::Send(json!({"c": "guess_del", "url": u}))]);
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn enter(h: HWND) {
+    guess_end();
     let t = menu::text_of(h).trim().to_string();
     if !t.is_empty() {
         run(vec![Do::Send(json!({"c": "nav", "q": t}))]);
@@ -2276,7 +2365,11 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, id: u
                 enter(h);
                 return LRESULT(0);
             }
+            if guess_key(h, k) {
+                return LRESULT(0);
+            }
             if key(k) {
+                guess_end();
                 return LRESULT(0);
             }
             if k == VK_ESCAPE {
@@ -2316,9 +2409,16 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, id: u
         }
         _ => {}
     }
+    let was = matches!(m, WM_CHAR | WM_KEYDOWN | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO).then(|| menu::text_of(h));
     let r = DefSubclassProc(h, m, w, l);
+    if let Some(t) = was {
+        typed(h, &t);
+    }
     match m {
         WM_SETFOCUS | WM_KILLFOCUS => {
+            if m == WM_KILLFOCUS {
+                guess_end();
+            }
             if id == 1 && m == WM_SETFOCUS {
                 SendMessageW(h, EM_SETSEL, WPARAM(0), LPARAM(-1));
             }
@@ -2343,6 +2443,8 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, id: u
     }
     r
 }
+#[allow(non_upper_case_globals)]
+const EM_SCROLLCARET_: u32 = 0x00B7;
 #[allow(non_upper_case_globals)]
 const EM_GETSEL_: u32 = 0x00B0;
 #[allow(non_upper_case_globals)]
@@ -2402,6 +2504,9 @@ unsafe extern "system" fn part_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     }
     if m == WM_ERASEBKGND {
         return LRESULT(1);
+    }
+    if matches!(m, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        guess_end();
     }
     let Some(p) = part_of(h) else {
         if m == WM_PAINT {

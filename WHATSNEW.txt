@@ -1,3 +1,9 @@
+0.28.0
+- New: suggestions while you type. Type "you" and YouTube comes up, from your history, your bookmarks and your home page. It works in the address bar and in the search box of the home page.
+- Pick one with the mouse, or with the arrow keys and Enter. Enter alone still opens or searches for exactly what you typed.
+- The cross at the end of a line takes that page out of your history.
+- What you type is sent to nobody before you press Enter. You can turn the suggestions off in Settings, under General.
+
 0.27.4
 - The speed limit now also works on websites that accept nothing but a real browser, where it was "not possible" before, and in incognito tabs. The file comes through the web engine itself, only as fast as you allow.
 - You can leave or close the page while such a file comes in. If a website gives a file only once, the card says "keep its page open".

@@ -147,6 +147,7 @@ impl Browser {
         }
     }
     pub fn pw_close(&mut self) {
+        crate::native::guess_end();
         if self.signin.list.is_some() && fillbox::is_open() {
             fillbox::close();
         }
