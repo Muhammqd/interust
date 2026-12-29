@@ -7,7 +7,7 @@ use crate::native::{red, Theme};
 use crate::paint::{self, hex, style, Rgb, R};
 use crate::screens::{Act, Build, El, FROM, K, KEY, REGION, TO};
 use crate::sorting;
-use crate::values::{Range, Say};
+use crate::values::{self, Range, Say};
 
 /// Name, background, text and accent.
 pub const PRESETS: [(&str, &str, &str, &str); 7] = [
@@ -104,6 +104,13 @@ impl Page<'_> {
     }
     fn numbers(&self, key: &'static str, l: &[(i64, &str)], off: bool) -> Part {
         self.select(key, &l.iter().map(|(v, t)| (json!(v), *t)).collect::<Vec<_>>(), off)
+    }
+    /// The speed limit for all downloads.
+    fn limit(&self) -> Part {
+        let now = self.num("dl_limit_kb").max(0) as u64;
+        let menu = values::limits(now, json!({"c": "limit_ask"}), |kb| json!({"c": "set", "k": "dl_limit_kb", "v": kb}));
+        let (label, w) = (values::speed(now), paint::width("7.55 MB/s", style(13.0 * self.b.s)) + self.k(50.0));
+        Part(K::Select(label, true), Act::Menu(menu), w.ceil(), self.k(34.0), String::new())
     }
     fn slider(&self, g: Range) -> Part {
         Part(K::Slider(g, self.num(g.key)), Act::Slide(g), self.k(340.0), self.k(28.0), String::new())
@@ -348,7 +355,7 @@ pub fn settings(b: &mut Build, t: &Theme, v: &Value, restart: bool, default: Opt
     l.push(p.toggle("dl_sched"));
     p.row("Hours for \u{201c}Download later\u{201d}", "Right-click a download, or use the link list, to save it for later. Interust must be open; it keeps the computer awake while something is waiting", l);
     p.row("Parts at once", "More can be faster, but some websites refuse it", vec![p.numbers("dl_conns", &[(2, "2"), (4, "4"), (8, "8 (normal)"), (16, "16")], false)]);
-    p.row("Speed limit", "For all fast downloads together. Right-click one download to limit only that one", vec![p.numbers("dl_limit_kb", &[(0, "No limit"), (500, "500 KB/s"), (1000, "1 MB/s"), (2000, "2 MB/s"), (5000, "5 MB/s"), (10000, "10 MB/s"), (20000, "20 MB/s")], false)]);
+    p.row("Speed limit", "For all downloads together. Right-click one download to limit only that one. 1\u{a0}MB/s is 8\u{a0}Mbps of your internet speed", vec![p.limit()]);
 
     p.sec("Translation");
     p.row("Page translation", "Detects pages in another language and offers to translate them. Pages open through Google Translate, so Google sees them. The toolbar button works even when this is off. Select text first to translate only that text.", vec![p.numbers("translate", &[(0, "Off"), (1, "Ask me"), (2, "Translate automatically")], false)]);

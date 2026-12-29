@@ -1,3 +1,17 @@
+0.27.4
+- The speed limit now also works on websites that accept nothing but a real browser, where it was "not possible" before, and in incognito tabs. The file comes through the web engine itself, only as fast as you allow.
+- You can leave or close the page while such a file comes in. If a website gives a file only once, the card says "keep its page open".
+- "Restart with limit" works on these websites too.
+
+0.27.3
+- Repaired: with a speed limit, some downloads stopped after a few MB and were called "Done", or never went on. That way of holding the speed is gone; the limit is now kept evenly, without stops.
+- The limit also works on websites that cannot continue a download. Pause keeps such a file where it is.
+- If a website ends a download too early, Interust says so. It never calls a cut-off file "Done".
+- When a website allows no limit, the card says "limit not possible", and "Restart with limit" tries it another way.
+
+0.27.1
+- More speed limits for downloads: 15 steps from 50 KB/s to 100 MB/s, and "Own speed", where you type your own, like 3.5 MB or 20 Mbps. In Settings for all downloads, and with a right-click for a single one.
+
 0.27.0
 - Interust saves passwords now. After you sign in to a website it asks "Save the password?". The next time, click the box for signing in and choose your account. A key in the toolbar does the same.
 - Bring your passwords over from Chrome, Edge, Brave, Opera or Firefox: export them there into a file, then Settings, Import from another browser, Choose file. Interust offers to delete that file afterwards.

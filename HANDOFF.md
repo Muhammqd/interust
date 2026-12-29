@@ -449,3 +449,22 @@ His report: Interust-Setup.exe (9.6 MB) from GitHub was complete in the folder, 
 - Not done: sign-in boxes in frames of other websites, adding a password by hand, suggesting strong passwords, passkeys.
 - Tabs: `draw_bar` paints the strip first, then covers what is beyond `tabs_end()`, then the rest; `at()` gives clicks beyond it to the buttons.
 - Tests: unit tests in `passwords.rs`; the page part with real Chromium on 17 kinds of sign-in pages; the rest with the stand-in engine under Wine. Not tested: Windows Hello, real WebView2.
+
+## Version 0.27.1: more speed limits
+- `values.rs`: `LIMITS`, `speed`, `speed_of` (understands MB, KB and Mbps), `limits` (one menu for Settings and for a single download). "Own speed" uses the small question of the menus (`limit_ask`, answer `limit_own`); a text that is no speed asks again.
+
+## Version 0.27.3: the speed limit, done properly (0.27.2 was withdrawn)
+- 0.27.2 held downloads of the web engine with quick Pause()/Resume(). On his computer files ended after 1 to 10 MB with "Done", or stood still. While nothing is read some servers hang up, and Chromium then calls a file without strong validators complete. Do not try that again. Network.emulateNetworkConditions is no way either: any change while a download runs sets it free (tried).
+- Only the helper keeps a limit. With one set it now also takes files that the website sends in one piece (`capped`, `ONE_PIECE` in dlhelper.rs), and works even when "Fast downloads" is off (one connection).
+- `Download::one`: such a file cannot be continued. Pause = `Cmd::Hold` (one byte per second, the connection stays); if it breaks, the download fails with a note and "Try again" begins anew (`dl_start`).
+- The helper refused (one connection per user, one-time links): the engine goes on without a limit, the card says "limit not possible" (`free`), "Restart with limit" (`solo`) ends the engine's download and starts the helper alone.
+- `dlwatch::cut_off`: finished with fewer bytes than announced is a failure, whatever the engine says.
+- Tests: /tmp/hs (servers: ranges, none, hangs up after 5 s, one connection, forbidden) and w7.py.
+
+## Version 0.27.4: a speed limit for downloads of the web engine (taken.rs)
+- His websites refuse the helper always (probably by its TLS handshake), so 0.27.3 said "limit not possible" and "Restart with limit" failed.
+- While `dl_limit_kb` > 0 every page has DevTools `Fetch.enable` for Document answers (`arm`). An answer that is a file (`Paused::file`: attachment or a kind no browser shows, size known, at least 256 KB) is taken with `Fetch.takeResponseBodyAsStream` and read with `IO.read` as fast as the limit allows (`next`/`piece`, a 15 ms timer). The connection never rests. Everything else gets `Fetch.continueRequest`.
+- The stream dies when its request ends, so also when the page is left. First the helper gets its chance (offer as always); if it refuses, a hidden page of our own (`carriers`, `dl_alone`) asks for the same file with the same referrer; when it gets it (same size), the user's page is let go. If not (one-time link, one connection), the file stays with its page (`stays`). If that is left, the hidden page tries once more from the beginning.
+- A tab that is closed while a file comes through it lives on hidden (`retire`).
+- A page must be watched before it opens its first address: `make_webview` opens it with `Line::go` after `Fetch.enable` when there is a limit.
+- Tests with a REAL Chromium: /tmp/st (srv.py: website for browsers only; relay.js: Chromium behind the test build; line.rs), w9.py, w10.py, w11.py. Any later change here must be tested this way, not with a stand-in.

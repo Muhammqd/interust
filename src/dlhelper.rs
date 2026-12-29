@@ -22,6 +22,8 @@ use tokio::sync::mpsc;
 
 /// How long the engine may take to prove it can fetch a file before the browser keeps it.
 const PROVE: Duration = Duration::from_secs(20);
+/// With a speed limit: so long the server has time to say whether it sends parts of the file.
+const ONE_PIECE: Duration = Duration::from_secs(4);
 /// Tries after a lost connection, on top of the engine's own quick ones (about ten minutes).
 const RETRIES: u32 = 20;
 
@@ -75,12 +77,16 @@ pub enum Cmd {
     /// Stop and delete what arrived.
     Drop { id: u64, path: PathBuf },
     Limit { id: u64, limit: u64 },
+    /// Wait with the connection open, or go on. For a file that the website sends only in one piece: after
+    /// a real stop it would begin again.
+    Hold { id: u64, on: bool },
 }
 
 enum Ctl {
     Stop,
     Drop,
     Limit(u64),
+    Hold(bool),
     Conns(u32),
 }
 
@@ -102,7 +108,7 @@ fn say(v: serde_json::Value) {
 }
 
 /// Mark the file as coming from the internet, as browsers do, so Windows SmartScreen checks it.
-fn mark(path: &Path, url: &str, referer: &str) {
+pub fn mark(path: &Path, url: &str, referer: &str) {
     #[cfg(windows)]
     {
         let clean = |s: &str| s.replace(['\r', '\n'], "");
@@ -182,6 +188,7 @@ async fn drive(mut s: Start, global: Arc<Limiter>, mut conns: u32, mut ctl: mpsc
     let began = Instant::now();
     let reject = |s: &Start, why: &str| say(json!({"e": "reject", "id": s.id, "op": s.op, "why": why}));
 
+    let (mut one, mut held) = (false, false); // one piece only; and it waits
     let fresh = s.mode == Mode::New;
     let mut before = None; // the resume state as it was, should the new address turn out wrong
     if s.mode == Mode::Refresh {
@@ -215,7 +222,9 @@ async fn drive(mut s: Start, global: Arc<Limiter>, mut conns: u32, mut ctl: mpsc
                 _ = tick.tick() => {}
                 // once told to stop, nothing more is read: a closed channel would answer at once
                 c = ctl.recv(), if !quiet => match c {
-                    Some(Ctl::Limit(n)) => { s.limit = n; d.set_speed_limit((n > 0).then_some(n)); }
+                    Some(Ctl::Limit(n)) => { s.limit = n; if !held { d.set_speed_limit((n > 0).then_some(n)); } }
+                    // (one byte in a second)
+                    Some(Ctl::Hold(on)) => { held = on; d.set_speed_limit(if on { Some(1) } else { (s.limit > 0).then_some(s.limit) }); }
                     Some(Ctl::Conns(n)) => { conns = n; d.set_connections(n); }
                     c => { quiet = true; delete = matches!(c, Some(Ctl::Drop)); d.cancel(); }
                 }
@@ -231,6 +240,7 @@ async fn drive(mut s: Start, global: Arc<Limiter>, mut conns: u32, mut ctl: mpsc
                 }
                 continue;
             }
+            one = v.resumable == Some(false) || v.resumable.is_none() && began.elapsed() > ONE_PIECE;
             shown = v.downloaded;
             if v.downloaded > last_got {
                 last_got = v.downloaded;
@@ -242,15 +252,19 @@ async fn drive(mut s: Start, global: Arc<Limiter>, mut conns: u32, mut ctl: mpsc
             if !proved {
                 // new bytes, so the engine has also compared what was here with the server's
                 let moving = v.downloaded > base && v.state != State::Probing && v.state != State::Failed;
-                let same = v.size == Some(s.size) && (v.resumable == Some(true) || v.state == State::Done);
+                // A website that sends a file only in one piece is quicker with the browser itself; but only
+                // here a speed limit can be kept.
+                let capped = s.limit > 0 || global.get().is_some();
+                let whole = v.resumable == Some(false) || began.elapsed() > ONE_PIECE;
+                let same = v.size == Some(s.size) && (v.resumable == Some(true) || v.state == State::Done || capped && whole);
                 if moving && same {
                     proved = true;
                     let whole = v.file.as_ref().filter(|_| v.state == State::Done);
-                    say(json!({"e": "accept", "id": s.id, "op": s.op, "path": whole}));
+                    say(json!({"e": "accept", "id": s.id, "op": s.op, "path": whole, "one": one}));
                 } else if ends
                     || v.size.is_some_and(|n| n != s.size)
                     || moving && v.resumable == Some(false)
-                    || began.elapsed() > PROVE
+                    || began.elapsed() > if capped { PROVE / 2 } else { PROVE }
                 {
                     // (`resumable` is None until the server has answered a request for a part)
                     let why = v.error.unwrap_or_else(|| "The server does not allow fast downloads.".into());
@@ -271,8 +285,8 @@ async fn drive(mut s: Start, global: Arc<Limiter>, mut conns: u32, mut ctl: mpsc
             if ends {
                 break v;
             }
-            if proved {
-                say(json!({"e": "up", "id": s.id, "state": "downloading", "got": v.downloaded,
+            if proved && !held {
+                say(json!({"e": "up", "id": s.id, "state": "downloading", "one": one, "got": v.downloaded,
                            "total": v.size.unwrap_or(s.size), "path": if named { s.path.as_path() } else { Path::new("") }}));
             }
         };
@@ -295,6 +309,10 @@ async fn drive(mut s: Start, global: Arc<Limiter>, mut conns: u32, mut ctl: mpsc
             return up("done", "", false);
         }
         let Some(err) = end.failure.clone() else { return up("paused", "", false) };
+        if one && end.downloaded > 0 {
+            remove_parts(&s.path);
+            return up("failed", "The connection was lost. This website cannot continue a file, so it has to begin again.", false);
+        }
         if !err.transient() || tries >= RETRIES {
             return up("failed", &err.to_string(), err.wants_new_address());
         }
@@ -308,6 +326,7 @@ async fn drive(mut s: Start, global: Arc<Limiter>, mut conns: u32, mut ctl: mpsc
                 _ = &mut wake => break,
                 c = ctl.recv() => match c {
                     Some(Ctl::Limit(n)) => s.limit = n,
+                    Some(Ctl::Hold(_)) => {}
                     Some(Ctl::Conns(n)) => conns = n,
                     c => {
                         if matches!(c, Some(Ctl::Drop)) { remove_parts(&s.path); }
@@ -364,6 +383,11 @@ pub fn run() {
                     Some(j) if j.send(Ctl::Drop).is_ok() => {}
                     _ => remove_parts(&path),
                 },
+                Cmd::Hold { id, on } => {
+                    if let Some(j) = jobs.get(&id) {
+                        let _ = j.send(Ctl::Hold(on));
+                    }
+                }
                 Cmd::Limit { id, limit } => {
                     if let Some(j) = jobs.get(&id) {
                         let _ = j.send(Ctl::Limit(limit));

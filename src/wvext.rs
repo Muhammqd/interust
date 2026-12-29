@@ -53,6 +53,12 @@ pub struct Target {
 
 /// A free file name in the chosen folder: `a.pdf`, then `a (1).pdf`, ... None if the folder is
 /// gone (e.g. an unplugged USB drive), so the download falls back to the Downloads folder.
+/// Can the DevTools protocol be used? (Not where there is no WebView2.)
+pub const CAN_LINE: bool = cfg!(windows);
+
+pub fn free_place(dir: &Path, name: &str) -> Option<PathBuf> {
+    target_path(dir, name)
+}
 fn target_path(dir: &Path, name: &str) -> Option<PathBuf> {
     if name.is_empty() || !dir.is_dir() {
         return None;
@@ -476,6 +482,64 @@ mod imp {
         }
     }
 
+    // ---- the DevTools protocol, for one page
+
+    #[derive(Clone)]
+    pub struct Line(ICoreWebView2);
+    pub fn line(wv: &WebView) -> Option<Line> {
+        unsafe { wv.controller().CoreWebView2() }.ok().map(Line)
+    }
+    impl Line {
+        /// `done` gets the answer, or None when it did not work. It does not run if the page is closed before.
+        pub fn call(&self, method: &str, with: &str, done: impl FnOnce(Option<&str>) + 'static) {
+            let done = Rc::new(Cell::new(Some(done)));
+            let d = done.clone();
+            let h = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |r, s| {
+                if let Some(f) = d.take() {
+                    f(r.is_ok().then_some(s.as_str()));
+                }
+                Ok(())
+            }));
+            if unsafe { self.0.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(with), &h) }.is_err() {
+                if let Some(f) = done.take() {
+                    f(None);
+                }
+            }
+        }
+        /// (`f` gets the page anew each time: if it kept it, neither would ever be freed)
+        pub fn on(&self, event: &str, f: impl Fn(&Line, &str) + 'static) {
+            let h = webview2_com::DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |page, args| {
+                if let (Some(p), Some(a)) = (page, args) {
+                    f(&Line(p), &text(|p| unsafe { a.ParameterObjectAsJson(p) }));
+                }
+                Ok(())
+            }));
+            let _ = unsafe { self.0.GetDevToolsProtocolEventReceiver(&HSTRING::from(event)).and_then(|r| r.add_DevToolsProtocolEventReceived(&h, &mut EventRegistrationToken::default())) };
+        }
+        pub fn go(&self, url: &str) {
+            let _ = unsafe { self.0.Navigate(&HSTRING::from(url)) };
+        }
+        pub fn source(&self) -> String {
+            text(|p| unsafe { self.0.Source(p) })
+        }
+        pub fn agent(&self) -> String {
+            agent_of(&self.0)
+        }
+        pub fn cookies(&self, url: &str, done: impl FnOnce(Vec<Cookie>) + 'static) {
+            cookies_of(&self.0, url, done);
+        }
+        fn downloads(&self) -> PathBuf {
+            let p = text(|p| unsafe { self.0.cast::<ICoreWebView2_13>()?.Profile()?.DefaultDownloadFolderPath(p) });
+            if p.is_empty() { PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Downloads") } else { p.into() }
+        }
+    }
+    /// Where a new file is to be.
+    pub fn place_for(line: &Line, name: &str, mime: &str) -> Option<PathBuf> {
+        let normal = line.downloads();
+        let dir = DIRS.with(|d| d.borrow().folder(name, mime, &normal));
+        target_path(&dir, name).or_else(|| target_path(&normal, name))
+    }
+
     pub fn watch_downloads(
         wv: &WebView,
         incog: bool,
@@ -588,6 +652,26 @@ mod imp {
     pub fn give_cookies(_: &WebView, _: &[Kept]) {}
     pub fn watch_downloads(_: &WebView, _: bool, _: impl Fn(DlInfo) + 'static, _: impl Fn(Offer) + 'static) {}
     pub fn set_fast_min(_: i64) {}
+    #[derive(Clone)]
+    pub struct Line;
+    pub fn line(_: &WebView) -> Option<Line> {
+        None
+    }
+    impl Line {
+        pub fn call(&self, _: &str, _: &str, _: impl FnOnce(Option<&str>) + 'static) {}
+        pub fn on(&self, _: &str, _: impl Fn(&Line, &str) + 'static) {}
+        pub fn go(&self, _: &str) {}
+        pub fn source(&self) -> String {
+            String::new()
+        }
+        pub fn agent(&self) -> String {
+            String::new()
+        }
+        pub fn cookies(&self, _: &str, _: impl FnOnce(Vec<super::Cookie>) + 'static) {}
+    }
+    pub fn place_for(_: &Line, _: &str, _: &str) -> Option<std::path::PathBuf> {
+        None
+    }
     pub fn first_id(_: u64) {}
     pub fn give_up(_: u64, _: &str) -> bool {
         false

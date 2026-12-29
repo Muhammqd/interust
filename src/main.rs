@@ -37,6 +37,7 @@ mod popups;
 mod sorting;
 mod stats;
 mod system;
+mod taken;
 mod translate;
 mod tray;
 mod update;
@@ -308,6 +309,11 @@ struct Download {
     later: bool,
     /// a link not started yet: `path` is only the folder
     fresh: bool,
+    /// the website sends it only in one piece: a stopped one has to begin again
+    one: bool,
+    /// such a one that waits with its connection open
+    #[serde(skip)]
+    held: bool,
     /// bytes and seconds measured in this run, for the statistics
     #[serde(skip)]
     moved: u64,
@@ -1017,6 +1023,8 @@ enum UserEvent {
     Dl(wvext::DlInfo),
     /// a tab's download that the helper may take over
     DlOffer(u64, Box<wvext::Offer>),
+    /// a download that needs a hidden page of its own
+    DlAlone(u64),
     /// cookies and user agent for going on with a download
     DlGo(u64, Vec<dlhelper::Cookie>, String),
     /// a word from the helper with this number; None = it has ended
@@ -1147,6 +1155,12 @@ struct Browser {
     /// the last page that was closed. It keeps the web engine, and with it the sign-ins of this
     /// session, for a moment
     helper: Option<WebView>,
+    /// hidden pages that a download comes through, by their number
+    carriers: Vec<(u64, WebView)>,
+    /// pages are watched for files, because there is a speed limit
+    armed: bool,
+    /// what the helper may take of the limit
+    shared: u64,
     helper_at: Instant,
     /// the cookies of the engine that rests or has ended (None: not here yet), and whether the next one needs them
     kept: Rc<RefCell<Option<Vec<wvext::Kept>>>>,
@@ -1284,6 +1298,9 @@ impl Browser {
         let mut b = Browser {
             window,
             helper: None,
+            carriers: Vec::new(),
+            armed: false,
+            shared: 0,
             helper_at: Instant::now(),
             kept: Rc::default(),
             kept_due: false,
@@ -1813,8 +1830,11 @@ impl Browser {
         if incognito {
             b = b.with_incognito(true);
         }
+        let first = url.filter(|u| self.settings.dl_limit_kb > 0 && !later && u.starts_with("http") && wvext::CAN_LINE);
         let b = match url {
             Some(_) if later => b,
+            // (with a speed limit the page is watched before it opens its first address)
+            Some(_) if first.is_some() => b,
             Some(u) => b.with_url(u),
             None => {
                 let (dir, word) = (data_dir(), self.wall_word.clone());
@@ -1864,6 +1884,16 @@ impl Browser {
                 let _ = p_offer.send_event(UserEvent::DlOffer(id, Box::new(o)));
             },
         );
+        if let Some(line) = wvext::line(&wv) {
+            taken::watch(&line, id, incognito, self.dl_ears(id));
+            if self.settings.dl_limit_kb > 0 {
+                taken::set_on(true);
+                taken::arm(&line, true);
+                if let Some(u) = first {
+                    line.go(u);
+                }
+            }
+        }
         wvext::page_menu(&wv, incognito, move |cmd| {
             let _ = p_menu.send_event(UserEvent::Ui(cmd));
         });
@@ -2006,12 +2036,18 @@ impl Browser {
         let v = std::mem::take(&mut self.tabs[i].webview);
         self.tabs[i].pending = None;
         let incog = self.tabs[i].incognito;
-        self.retire(v, incog);
+        self.retire(v, incog, self.tabs[i].id);
     }
 
     /// A page is no longer needed. The last one stays for a moment (see `helper`).
-    fn retire(&mut self, v: View, incog: bool) {
+    fn retire(&mut self, v: View, incog: bool, id: u64) {
         let Some(w) = v.0 else { return };
+        if taken::needs(id) && !self.exit {
+            // a file still comes through it
+            let _ = w.set_visible(false);
+            self.carriers.push((id, w));
+            return;
+        }
         if !incog && self.visited && !self.exit && self.tabs.iter().all(|t| t.webview.0.is_none()) {
             let _ = w.set_visible(false);
             let _ = w.load_url("about:blank");
@@ -2026,6 +2062,84 @@ impl Browser {
         } else {
             wvext::close(&w);
             self.engine_over();
+        }
+    }
+
+    /// The hidden pages that no download needs any more.
+    fn carriers_over(&mut self) {
+        let old = std::mem::take(&mut self.carriers);
+        let n = old.len();
+        for (id, w) in old {
+            if taken::needs(id) {
+                self.carriers.push((id, w));
+            } else {
+                wvext::close(&w);
+            }
+        }
+        if self.carriers.len() < n {
+            self.engine_over();
+        }
+    }
+    fn dl_ears(&self, tab: u64) -> taken::Ears {
+        let (a, b, c) = (self.proxy.clone(), self.proxy.clone(), self.proxy.clone());
+        taken::Ears {
+            tell: Box::new(move |i| {
+                let _ = a.send_event(UserEvent::Dl(i));
+            }),
+            offer: Box::new(move |o| {
+                let _ = b.send_event(UserEvent::DlOffer(tab, Box::new(o)));
+            }),
+            alone: Box::new(move |id| {
+                let _ = c.send_event(UserEvent::DlAlone(id));
+            }),
+        }
+    }
+    /// The file of a download is asked for once more in a page that nobody sees, so that the user's own page
+    /// can be left.
+    fn dl_alone(&mut self, id: u64) {
+        if !taken::has(id) {
+            return;
+        }
+        self.next_id += 1;
+        let view = self.next_id;
+        let Ok(w) = self.make_page(view, Some("about:blank"), taken::is_incognito(id), true) else { return };
+        if let (Some(line), Some((url, refer))) = (wvext::line(&w), taken::expect(id, view)) {
+            if self.settings.dl_limit_kb == 0 {
+                taken::arm(&line, true); // (otherwise it is already)
+            }
+            let mut go = json!({"url": url, "transitionType": "link"});
+            if !refer.is_empty() {
+                go["referrer"] = json!(refer);
+            }
+            line.call("Page.navigate", &go.to_string(), |_| {});
+        }
+        self.carriers.push((view, w));
+    }
+    /// Pages are watched for files only while there is a limit.
+    fn arm_pages(&mut self) {
+        let on = self.settings.dl_limit_kb > 0;
+        taken::set_on(on);
+        if std::mem::replace(&mut self.armed, on) == on {
+            return;
+        }
+        for t in self.tabs.iter().filter(|t| on || !taken::needs(t.id)) {
+            if let Some(l) = t.webview.0.as_ref().and_then(wvext::line) {
+                taken::arm(&l, on);
+            }
+        }
+        if let Some(l) = self.helper.as_ref().and_then(wvext::line) {
+            taken::arm(&l, on);
+        }
+    }
+    /// The speed limit is for everything together. To be called when a download begins or ends, and when the
+    /// limit changes.
+    fn share_limit(&mut self) {
+        let here = self.downloads.iter().filter(|d| !d.engine && d.state == "downloading" && taken::has(d.id)).count() as u64;
+        let (each, helper) = taken::share(self.settings.dl_limit_kb as u64 * 1000, here, self.dl_running() as u64);
+        taken::set_share(each);
+        if std::mem::replace(&mut self.shared, helper) != helper {
+            let o = self.eng_opts();
+            self.engine.write(&o);
         }
     }
 
@@ -2075,7 +2189,7 @@ impl Browser {
     /// The engine runs, maybe for the first time: are all extensions there?
     /// A page has been closed. If it was the last one, the engine ends with it.
     fn engine_over(&mut self) {
-        if self.helper.is_none() && self.tabs.iter().all(|t| t.webview.0.is_none()) {
+        if self.helper.is_none() && self.carriers.is_empty() && self.tabs.iter().all(|t| t.webview.0.is_none()) {
             self.tidy = Some(Instant::now());
             self.tick_in(Duration::from_millis(1500));
         }
@@ -2202,7 +2316,7 @@ impl Browser {
         }
         let gone = self.tabs.remove(i);
         let incog = gone.incognito;
-        self.retire(gone.webview, incog);
+        self.retire(gone.webview, incog, id);
         popups::closed(id);
         if !self.tabs.iter().any(|t| t.incognito) {
             // leave no trace of finished incognito downloads
@@ -2727,6 +2841,23 @@ impl Browser {
             "group_ask" => {
                 // asks for a name in the toolbar view, which answers with group_new or group_rename
                 native::call("ask", &v);
+            }
+            "limit_ask" => {
+                let id = v["id"].as_u64();
+                let kb = match id {
+                    Some(id) => self.downloads.iter().find(|d| d.id == id).map_or(0, |d| d.limit / 1000),
+                    None => self.settings.dl_limit_kb as u64,
+                };
+                native::call("ask_limit", &json!({"id": id, "now": if kb > 0 { values::speed(kb) } else { String::new() }}));
+            }
+            "limit_own" => {
+                let (id, t) = (v["id"].as_u64(), s("name"));
+                match (values::speed_of(&t), id) {
+                    (Some(kb), Some(id)) => self.dl_do(id, "limit", kb * 1000),
+                    (Some(kb), None) => self.apply_setting("dl_limit_kb", &json!(kb)),
+                    _ if t.trim().is_empty() => {}
+                    _ => native::call("ask_limit", &json!({"id": id, "now": t, "bad": true})),
+                }
             }
             "group_rename" => {
                 let n: String = s("name").trim().chars().take(24).collect();
@@ -4054,6 +4185,8 @@ impl Browser {
             self.tick_cpu();
         }
         if k.starts_with("dl_") {
+            self.arm_pages();
+            self.share_limit();
             self.set_fast_min();
             let o = self.eng_opts();
             self.engine.write(&o);
@@ -4105,6 +4238,7 @@ impl Browser {
     }
 
     fn shutdown(&mut self) {
+        taken::end();
         self.save_data();
         self.save_dls();
         save_json("stats.json", &self.stats);
@@ -4426,7 +4560,7 @@ impl Browser {
                         id: i.id, name: String::new(), url: i.url.clone(), path: String::new(), state: String::new(),
                         time: now(), got: 0, total: 0, speed: 0.0, can_resume: false, incog: i.incog,
                         engine: false, note: String::new(), new_link: false, page: String::new(), limit: 0,
-                        later: false, fresh: false, moved: 0, secs: 0.0,
+                        later: false, fresh: false, one: false, held: false, moved: 0, secs: 0.0,
                         sample: (Instant::now(), i.got),
                     },
                 );
@@ -4472,6 +4606,8 @@ impl Browser {
         }
         self.set_shelf();
         if changed {
+            self.share_limit();
+            self.carriers_over();
             self.push_dl();
             self.shelf_at = Instant::now();
             self.save_dls();
@@ -4491,6 +4627,8 @@ impl Browser {
         }
         self.set_shelf();
         self.save_dls();
+        self.share_limit();
+        self.carriers_over();
         self.push_dl();
         self.push_state();
     }
@@ -4501,7 +4639,7 @@ impl Browser {
     /// since only it can hold to one; while a download waits for a new link, any file may be it.
     fn set_fast_min(&self) {
         let s = &self.settings;
-        wvext::set_fast_min(if !s.dl_fast {
+        wvext::set_fast_min(if !s.dl_fast && s.dl_limit_kb == 0 {
             0
         } else if self.refresh.is_some() {
             1
@@ -4513,7 +4651,7 @@ impl Browser {
     }
 
     fn eng_opts(&self) -> dlhelper::Cmd {
-        dlhelper::Cmd::Opts { limit: self.settings.dl_limit_kb as u64 * 1000, conns: self.settings.dl_conns }
+        dlhelper::Cmd::Opts { limit: self.shared, conns: if self.settings.dl_fast { self.settings.dl_conns } else { 1 } }
     }
 
     fn eng_send(&mut self, cmd: dlhelper::Cmd) {
@@ -4521,6 +4659,17 @@ impl Browser {
         self.engine.send(&cmd, opts, move |gen, v| {
             let _ = proxy.send_event(UserEvent::Eng(gen, v));
         });
+    }
+
+    // (a download of the web engine is either all its own, or read out of it in taken.rs)
+    fn op_offered(id: u64, on: bool) {
+        if taken::has(id) { taken::offered(id, on) } else { wvext::offered(id, on) }
+    }
+    fn op_give_up(id: u64, helpers: &str) -> bool {
+        taken::give_up(id) || wvext::give_up(id, helpers)
+    }
+    fn op_control(id: u64, what: &str) {
+        if taken::has(id) { taken::control(id, what) } else { wvext::control(id, what) }
     }
 
     fn on_offer(&mut self, tab: u64, o: wvext::Offer) {
@@ -4537,8 +4686,11 @@ impl Browser {
             Some(d) => (d.id, d.path.clone(), d.got, d.limit, dlhelper::Mode::Refresh),
             None => (o.op, o.path, 0, 0, dlhelper::Mode::New),
         };
+        if let Some(d) = self.downloads.iter_mut().find(|d| d.id == o.op) {
+            d.page = page.clone();
+        }
         self.offers.insert(id, (o.op, o.url.clone(), page.clone()));
-        wvext::offered(o.op, true);
+        Self::op_offered(o.op, true);
         self.eng_send(dlhelper::Cmd::Start(Box::new(dlhelper::Start {
             id,
             op: o.op,
@@ -4563,7 +4715,7 @@ impl Browser {
             // it ended without being asked to
             self.engine.close();
             for (_, (op, ..)) in self.offers.drain() {
-                wvext::offered(op, false);
+                Self::op_offered(op, false);
             }
             let lost: Vec<u64> = self
                 .downloads
@@ -4571,6 +4723,7 @@ impl Browser {
                 .filter(|d| d.engine && (d.state == "downloading" || d.state == "waiting"))
                 .map(|d| d.id)
                 .collect();
+            self.downloads.iter_mut().for_each(|d| d.held = false);
             for id in lost {
                 self.dl_local(id, "failed", "The download helper stopped.");
             }
@@ -4581,7 +4734,7 @@ impl Browser {
             "accept" => {
                 let Some((op, url, page)) = self.offers.remove(&id) else { return };
                 let refreshed = id != op;
-                if !wvext::give_up(op, v["path"].as_str().unwrap_or("")) {
+                if !Self::op_give_up(op, v["path"].as_str().unwrap_or("")) {
                     // WebView2 finished first, or the user cancelled; what the helper has is of no use
                     if !refreshed {
                         self.unwanted.insert(id);
@@ -4606,7 +4759,7 @@ impl Browser {
                     d.speed = 0.0;
                 }
                 let max = self.settings.dl_max as usize;
-                if max > 0 && self.dl_running() > max {
+                if max > 0 && self.dl_running() > max && v["one"] != true {
                     self.engine.write(&dlhelper::Cmd::Stop { id });
                     self.dl_local(id, "queued", "");
                 }
@@ -4615,7 +4768,7 @@ impl Browser {
             "reject" => {
                 // WebView2 simply goes on with its download
                 if let Some((op, ..)) = self.offers.remove(&id) {
-                    wvext::offered(op, false);
+                    Self::op_offered(op, false);
                     if op != id {
                         if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
                             d.note = "That was a different file.".into();
@@ -4635,7 +4788,13 @@ impl Browser {
                     }
                 }
             }
+            // (it was said before the pause)
+            "up" if v["state"] == "downloading" && self.downloads.iter().any(|d| d.id == id && d.held) => {}
             "up" => {
+                if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                    d.one = v["one"].as_bool().unwrap_or(d.one);
+                    d.held = false;
+                }
                 let state = match v["state"].as_str().unwrap_or("") {
                     "downloading" => "downloading",
                     "waiting" => "waiting",
@@ -4682,18 +4841,39 @@ impl Browser {
     /// A button or menu item of a download.
     fn dl_do(&mut self, id: u64, what: &str, n: u64) {
         let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) else { return };
+        if !d.engine && what == "limit" {
+            d.limit = n;
+            taken::set_limit(id, n);
+            self.push_dl();
+            return;
+        }
+        if !d.engine && what == "solo" {
+            // it began before there was a limit: once more, through a page of our own
+            let (url, page, path, total, incog) = (d.url.clone(), d.page.clone(), PathBuf::from(&d.path), d.total, d.incog);
+            if !url.starts_with("http") || !Self::op_give_up(id, "") {
+                return;
+            }
+            self.offers.retain(|_, o| o.0 != id);
+            taken::again(id, &url, &engine::referer(&page, &url), &path, total, incog, self.dl_ears(0));
+            return;
+        }
         if !d.engine {
             if what == "cancel" && d.state == "failed" {
                 self.dl_forget(id);
             }
-            wvext::control(id, what);
+            Self::op_control(id, what);
             return;
         }
         match what {
             "pause" => {
-                self.engine.write(&dlhelper::Cmd::Stop { id });
+                self.dl_stop(id);
                 self.dl_local(id, "paused", "");
                 self.pump();
+            }
+            "resume" if d.held => {
+                d.held = false;
+                self.engine.write(&dlhelper::Cmd::Hold { id, on: false });
+                self.dl_local(id, "downloading", "");
             }
             "resume" => {
                 d.later = false;
@@ -4746,7 +4926,23 @@ impl Browser {
         self.downloads.iter().filter(|d| d.engine && (d.state == "downloading" || d.state == "waiting")).count()
     }
 
+    /// For a pause.
+    fn dl_stop(&mut self, id: u64) {
+        let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) else { return };
+        d.held = d.one && d.state == "downloading";
+        self.engine.write(&if d.held { dlhelper::Cmd::Hold { id, on: true } } else { dlhelper::Cmd::Stop { id } });
+    }
+
     fn dl_start(&mut self, id: u64) {
+        if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id && d.one) {
+            // what is there of it is of no use
+            let path = PathBuf::from(&d.path);
+            if !d.fresh {
+                dlhelper::remove_parts(&path);
+                d.path = path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            }
+            (d.fresh, d.one, d.held, d.got) = (true, false, false, 0);
+        }
         let Some(url) = self.downloads.iter().find(|d| d.id == id).map(|d| d.url.clone()) else { return };
         self.dl_local(id, "downloading", "");
         let proxy = self.proxy.clone();
@@ -4792,15 +4988,17 @@ impl Browser {
             .collect();
         for (id, engine) in ids {
             if !engine {
-                wvext::control(id, "pause");
+                Self::op_control(id, "pause");
                 continue;
             }
             if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
                 d.later = false;
             }
             if what == "pause" {
-                self.engine.write(&dlhelper::Cmd::Stop { id });
+                self.dl_stop(id);
                 self.dl_local(id, "paused", "");
+            } else if self.downloads.iter().any(|d| d.id == id && d.held) {
+                self.dl_do(id, "resume", 0);
             } else {
                 self.dl_local(id, "queued", "");
             }
@@ -4850,7 +5048,7 @@ impl Browser {
                     id: wvext::new_id(), path: dirs.folder(&name, hint, &normal).to_string_lossy().to_string(), name,
                     url: url.into(), state: "queued".into(), time: now(), got: 0, total: 0, speed: 0.0, can_resume: true,
                     incog: false, engine: true, note: String::new(), new_link: false, page: page.clone(), limit: 0,
-                    later, fresh: true, moved: 0, secs: 0.0, sample: (Instant::now(), 0),
+                    later, fresh: true, one: false, held: false, moved: 0, secs: 0.0, sample: (Instant::now(), 0),
                 },
             );
         }
@@ -4902,6 +5100,7 @@ impl Browser {
                 failed: d.state == "failed",
                 later: d.later && d.state == "queued",
                 fresh: d.fresh,
+                one: d.one,
                 video: None,
             })
             .collect();
@@ -4931,7 +5130,7 @@ impl Browser {
                 path: d.path,
                 state: if d.failed { "failed" } else if d.later { "queued" } else { "paused" }.into(),
                 time: d.time,
-                got: d.got,
+                got: if d.one { 0 } else { d.got },
                 total: d.total,
                 speed: 0.0,
                 can_resume: true,
@@ -4943,6 +5142,8 @@ impl Browser {
                 limit: d.limit,
                 later: d.later,
                 fresh: d.fresh,
+                one: d.one,
+                held: false,
                 moved: 0,
                 secs: 0.0,
                 sample: (Instant::now(), d.got),
@@ -5000,8 +5201,24 @@ impl Browser {
     fn push_dl(&self) {
         {
             // the whole list only while it is on screen; it can be hundreds long
+            // The web engine cannot keep to a speed limit. Where the helper could not take the file over, the
+            // card says so, and offers to begin again with the helper alone.
+            let capped = self.settings.dl_limit_kb > 0;
+            let say = |d: &Download| {
+                let mut v = json!(d);
+                let held = taken::has(d.id);
+                if held {
+                    v["held"] = json!(true);
+                    v["stay"] = json!(taken::stays(d.id));
+                    v["limited"] = json!(capped || d.limit > 0);
+                }
+                if capped && !held && !d.engine && d.state == "downloading" && now().saturating_sub(d.time) > 2 && !self.offers.values().any(|o| o.0 == d.id) {
+                    v["free"] = json!(if d.url.starts_with("http") { 2 } else { 1 });
+                }
+                v
+            };
             if self.panel.as_deref() == Some("downloads") {
-                screens::call("downloads", &json!(self.downloads));
+                screens::call("downloads", &json!(self.downloads.iter().map(say).collect::<Vec<_>>()));
             }
             let rank = |d: &Download| match d.state.as_str() {
                 "downloading" | "waiting" => 0,
@@ -5014,7 +5231,7 @@ impl Browser {
                 self.shelf.iter().filter_map(|id| self.downloads.iter().find(|d| d.id == *id)).collect();
             bar.sort_by_key(|d| rank(d));
             let (n, bar) = (bar.len(), &bar[..bar.len().min(3)]);
-            native::call("dl", &json!([bar, n]));
+            native::call("dl", &json!([bar.iter().map(|d| say(d)).collect::<Vec<_>>(), n]));
         }
     }
 
@@ -5112,6 +5329,9 @@ impl Browser {
     }
 
     fn tick(&mut self) {
+        self.arm_pages();
+        self.share_limit();
+        self.carriers_over();
         self.rest();
         if self.tidy.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
             self.tidy = None;
@@ -5235,7 +5455,7 @@ impl Browser {
         // nothing left to download: let the helper go, and its memory with it
         if self.engine.running()
             && self.offers.is_empty()
-            && !self.downloads.iter().any(|d| d.engine && (d.state == "downloading" || d.state == "waiting"))
+            && !self.downloads.iter().any(|d| d.engine && (d.held || d.state == "downloading" || d.state == "waiting"))
         {
             self.engine.close();
         }
@@ -5443,6 +5663,7 @@ impl Browser {
             UserEvent::Update(s) => self.on_update(s),
             UserEvent::Dl(i) => self.on_download(i),
             UserEvent::DlOffer(tab, o) => self.on_offer(tab, *o),
+            UserEvent::DlAlone(id) => self.dl_alone(id),
             UserEvent::DlGo(id, c, agent) => self.on_dl_go(id, c, agent),
             UserEvent::Eng(gen, v) => self.on_engine(gen, v),
             UserEvent::Grabbed(id, l) => self.on_grabbed(id, &l),

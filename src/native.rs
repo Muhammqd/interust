@@ -23,6 +23,7 @@ use crate::form;
 use crate::homelook::{self, Place};
 use crate::fillbox;
 use crate::menu;
+use crate::values;
 use crate::paint::{self, hex, mix, style, Canvas, Rgb, Style, R};
 use crate::pics;
 
@@ -352,9 +353,9 @@ fn down(k: VIRTUAL_KEY) -> bool {
 pub fn fs(b: f64) -> String {
     if b < 1e3 {
         format!("{} B", b.round())
-    } else if b < 1e6 {
+    } else if b < 999_500.0 {
         format!("{} KB", (b / 1e3).round())
-    } else if b < 1e9 {
+    } else if b < 999_950_000.0 {
         format!("{:.1} MB", b / 1e6)
     } else {
         format!("{:.2} GB", b / 1e9)
@@ -772,6 +773,13 @@ impl Native {
             }
             "home_err" => self.home_err = v.as_str().unwrap_or("").into(),
             "home_note" => self.home_note = v.as_str().unwrap_or("").into(),
+            "ask_limit" => {
+                let title = if v["bad"] == true { "Type a number, like 3 MB or 20 Mbps" } else if v["id"].is_null() { "Speed limit for all downloads" } else { "Speed limit for this download" };
+                let ask = menu::Ask { title: title.into(), place: "Like 3 MB or 20 Mbps".into(), value: v["now"].as_str().unwrap_or("").into(), button: "Set".into(), cmd: json!({"c": "limit_own", "id": v["id"]}) };
+                let mut p = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut p) };
+                out.push(Do::Menu(Vec::new(), Some(ask), p, HWND::default()));
+            }
             "ask" => {
                 let g = v["g"].as_u64().unwrap_or(0);
                 let old = self.groups.iter().find(|x| x.id == g).cloned();
@@ -1890,8 +1898,13 @@ pub fn card_text(x: &Value, sched: Option<i64>) -> String {
                     t += &format!(" \u{b7} {}", left((total - got) / speed));
                 }
             }
-            if n("limit") > 0.0 {
+            if x["free"].is_number() {
+                t += " \u{b7} limit not possible";
+            } else if n("limit") > 0.0 || x["limited"] == true {
                 t += " \u{b7} limited";
+            }
+            if x["stay"] == true {
+                t += " \u{b7} keep its page open";
             }
             t
         }
@@ -1927,6 +1940,7 @@ pub fn card_buttons(x: &Value) -> Vec<(&'static str, Value)> {
     let id = x["id"].clone();
     let go = |a: &str| json!({"c": "dl_do", "a": a, "id": id});
     match x["state"].as_str().unwrap_or("") {
+        "downloading" if x["free"] == 2 => vec![("Restart with limit", go("solo")), ("Pause", go("pause")), ("Cancel", go("cancel"))],
         "downloading" | "waiting" => vec![("Pause", go("pause")), ("Cancel", go("cancel"))],
         "paused" => vec![("Resume", go("resume")), ("Cancel", go("cancel"))],
         "queued" => vec![("Start now", go("now")), ("Remove", go("cancel"))],
@@ -1958,13 +1972,11 @@ pub fn card_ctx(x: &Value) -> Vec<Value> {
         _ if x["can_resume"] == true => m.push(json!(["Resume", go("resume", 0)])),
         _ => {}
     }
-    if x["engine"] == true {
-        let now = x["limit"].as_u64().unwrap_or(0);
-        let l: Vec<Value> = [(0, "No limit"), (500_000, "500 KB/s"), (1_000_000, "1 MB/s"), (2_000_000, "2 MB/s"), (5_000_000, "5 MB/s"), (10_000_000, "10 MB/s")]
-            .iter()
-            .map(|(v, t)| json!([t, go("limit", *v), *v == now]))
-            .collect();
+    if x["engine"] == true || x["held"] == true {
+        let l = values::limits(x["limit"].as_u64().unwrap_or(0) / 1000, json!({"c": "limit_ask", "id": id}), |kb| go("limit", kb * 1000));
         m.push(json!(["Speed limit", l]));
+    }
+    if x["engine"] == true {
         if !(x["later"] == true && st == "queued") {
             m.push(json!(["Download later", go("later", 0)]));
         }

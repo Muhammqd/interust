@@ -774,7 +774,7 @@ impl Screen {
     fn patch(&mut self, new: &Value) -> bool {
         let (Some(a), Some(b)) = (self.data.as_array(), new.as_array()) else { return false };
         // what decides about the buttons and the menu
-        let same = |x: &Value, y: &Value| ["id", "state", "can_resume", "new_link", "engine", "limit", "later", "name", "note"].iter().all(|k| x[*k] == y[*k]);
+        let same = |x: &Value, y: &Value| ["id", "state", "can_resume", "new_link", "engine", "limit", "free", "held", "limited", "stay", "later", "name", "note"].iter().all(|k| x[*k] == y[*k]);
         if a.len() != b.len() || !a.iter().zip(b).all(|(x, y)| same(x, y)) {
             return false;
         }

@@ -114,6 +114,8 @@ pub struct Saved {
     /// saved for later
     pub later: bool,
     pub fresh: bool,
+    /// the website sends it only in one piece
+    pub one: bool,
     /// set by version 0.9 for its video downloads, which are gone again
     #[serde(skip_serializing)]
     pub video: Option<serde_json::Value>,

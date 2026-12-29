@@ -45,6 +45,57 @@ impl Range {
     }
 }
 
+/// The speed limits to choose from, KB/s; 0 is none.
+pub const LIMITS: [u64; 16] = [0, 50, 100, 250, 500, 750, 1000, 2000, 3000, 5000, 7500, 10_000, 15_000, 20_000, 50_000, 100_000];
+/// `3.5 MB/s` for 3500.
+pub fn speed(kb: u64) -> String {
+    match kb {
+        0 => "No limit".into(),
+        1..=999 => format!("{kb} KB/s"),
+        _ => format!("{} MB/s", (kb as f64 / 10.0).round() / 100.0),
+    }
+}
+/// The KB/s that somebody means: `3`, `3.5 MB`, `800 kb/s`, `20 Mbps`. A number alone is MB/s. 0 is no limit.
+pub fn speed_of(t: &str) -> Option<u64> {
+    let t: String = t
+        .chars()
+        .map(|c| match c {
+            '\u{660}'..='\u{669}' => (b'0' + (c as u32 - 0x660) as u8) as char,
+            '\u{6f0}'..='\u{6f9}' => (b'0' + (c as u32 - 0x6f0) as u8) as char,
+            ',' | '\u{66b}' => '.',
+            c => c.to_ascii_lowercase(),
+        })
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let at = t.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(t.len());
+    let n: f64 = t[..at].parse().ok()?;
+    let kb = match &t[at..] {
+        "" | "m" | "mb" | "mb/s" | "mbyte" | "mbyte/s" => n * 1000.0,
+        "k" | "kb" | "kb/s" | "kbyte" | "kbyte/s" => n,
+        "g" | "gb" | "gb/s" => n * 1e6,
+        // what the internet providers write: eight bits are one byte
+        "mbps" | "mbit" | "mbit/s" | "mbits" => n * 125.0,
+        "kbps" | "kbit" | "kbit/s" | "kbits" => n / 8.0,
+        "gbps" | "gbit" | "gbit/s" => n * 125_000.0,
+        _ => return None,
+    };
+    // (with less than 10 KB/s many servers give up)
+    Some(if kb == 0.0 { 0 } else { kb.round().clamp(10.0, 1e6) as u64 })
+}
+
+/// The menu of speed limits. `go`: the command for one of them.
+pub fn limits(now: u64, own: serde_json::Value, go: impl Fn(u64) -> serde_json::Value) -> Vec<serde_json::Value> {
+    let mut l = LIMITS.to_vec();
+    if !l.contains(&now) {
+        l.push(now);
+        l.sort();
+    }
+    let mut m: Vec<_> = l.into_iter().map(|kb| serde_json::json!([speed(kb), go(kb), kb == now])).collect();
+    m.push("-".into());
+    m.push(serde_json::json!(["Own speed\u{2026}", own]));
+    m
+}
+
 /// `01:00` for 60 minutes.
 pub fn clock(m: u64) -> String {
     format!("{:02}:{:02}", m / 60 % 24, m % 60)
@@ -79,6 +130,20 @@ pub fn minutes(t: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn speeds() {
+        for (t, kb) in [("3", 3000), ("3.5 MB", 3500), (" 3,5 mb/s ", 3500), ("800 KB/s", 800), ("800k", 800), ("20 Mbps", 2500), ("20mbit/s", 2500), ("1 Gbps", 125_000), ("\u{663}", 3000), ("0", 0), ("0.001", 10), ("1 KB", 10), ("9999999", 1_000_000), ("0.75", 750)] {
+            assert_eq!(speed_of(t), Some(kb), "{t}");
+        }
+        for t in ["", "fast", "-3", "3 apples", "1.2.3", "mb", ".", "NaN", "inf", "1e9"] {
+            assert_eq!(speed_of(t), None, "{t}");
+        }
+        assert_eq!([0, 750, 1000, 3500, 7500, 2550, 125_000].map(speed), ["No limit", "750 KB/s", "1 MB/s", "3.5 MB/s", "7.5 MB/s", "2.55 MB/s", "125 MB/s"]);
+        for kb in LIMITS {
+            assert!(kb == 0 || speed_of(&speed(kb)) == Some(kb));
+        }
+    }
+
     #[test]
     fn times() {
         for (t, m) in [("1", Some(60)), ("01:30", Some(90)), ("130", Some(90)), ("2345", Some(1425)), ("1:30 pm", Some(810)), ("12am", Some(0)), ("12 PM", Some(720)), ("7.15", Some(435)), ("0:00", Some(0)), ("24:00", None), ("1:75", None), ("13pm", None), ("", None), ("abc", None), ("é1", None), ("1:2:3", None), ("12345", None), ("-1", None)] {

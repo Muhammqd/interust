@@ -64,6 +64,11 @@ impl Disk {
     }
 }
 
+/// Less on the disk than was announced? (More is fine: it came packed.)
+pub fn cut_off(there: i64, announced: i64) -> bool {
+    announced > 0 && there < announced
+}
+
 /// A file that came a second time because the engine and the helper both finished it.
 pub fn same_place(a: &str, b: &str) -> bool {
     PathBuf::from(a.to_lowercase()) == PathBuf::from(b.to_lowercase())
@@ -98,6 +103,8 @@ mod win {
         offered: Cell<bool>,
         /// what was said last: how much, and the state
         said: Cell<(i64, &'static str)>,
+        /// the size that was announced (the engine forgets it when the connection ends too early)
+        size: Cell<i64>,
     }
     thread_local! {
         static OPS: RefCell<HashMap<u64, Rc<Op>>> = RefCell::new(HashMap::new());
@@ -114,7 +121,7 @@ mod win {
 
     /// `path`: where it will be.
     pub fn follow(id: u64, op: &ICoreWebView2DownloadOperation, path: &Path, incog: bool, tell: Rc<dyn Fn(DlInfo)>) {
-        let o = Op { op: op.clone(), incog, tell, disk: RefCell::new(Disk::new(path)), offered: Cell::new(false), said: Cell::new((-1, "")) };
+        let o = Op { op: op.clone(), incog, tell, disk: RefCell::new(Disk::new(path)), offered: Cell::new(false), said: Cell::new((-1, "")), size: Cell::new(0) };
         OPS.with(|m| m.borrow_mut().insert(id, Rc::new(o)));
         ask_again();
     }
@@ -166,6 +173,7 @@ mod win {
             "failed"
         };
         total = total.max(0);
+        o.size.set(o.size.get().max(total));
         if state == "downloading" && !path.is_empty() {
             let file = Path::new(&path);
             let mut disk = o.disk.borrow_mut();
@@ -180,10 +188,22 @@ mod win {
                 }
             }
         }
+        // The engine also calls a file finished when the website hung up in the middle of it.
+        let mut note = String::new();
+        let over = state == "done" || state == "canceled" || st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+        if state == "done" {
+            let there = std::fs::metadata(&path).map_or(got, |m| m.len() as i64);
+            if super::cut_off(there, o.size.get()) {
+                state = "failed";
+                (got, total) = (there, o.size.get());
+                note = "The website ended the download too early. The file is not complete.".into();
+                can = BOOL(0);
+            }
+        }
         o.said.set((got, state));
         let url = text(|p| unsafe { o.op.Uri(p) });
-        let info = DlInfo { id, url, path, got, total, state, can_resume: can.as_bool(), incog: o.incog, ..Default::default() };
-        if state == "done" || state == "canceled" {
+        let info = DlInfo { id, url, path, got, total, state, can_resume: can.as_bool(), incog: o.incog, note, ..Default::default() };
+        if over {
             OPS.with(|m| m.borrow_mut().remove(&id));
         }
         (o.tell)(info);
@@ -272,6 +292,7 @@ mod tests {
         assert_eq!(k.finished(&p, 100), Some(100));
         assert_eq!(k.finished(&d, 0), None);
         fs::remove_dir_all(&d).unwrap();
+        assert!(cut_off(1_000_000, 1_000_000_000) && !cut_off(100, 100) && !cut_off(300, 100) && !cut_off(5, 0) && !cut_off(5, -1));
         assert!(same_place("C:/A/b.EXE", "c:/a/B.exe") && !same_place("a.exe", "a (1).exe"));
     }
 }
