@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 
-use crate::host_of;
+use serde_json::{json, Value};
+
+use crate::shared::{host_of, may_open, normalize, now, Bookmark, HistoryItem, ENGINES};
 
 /// So many are shown at most.
 pub const MOST: usize = 7;
@@ -139,6 +141,41 @@ pub fn best<'a>(typed: &str, pages: impl Iterator<Item = (&'a str, &'a str, u64,
         *n <= SAME
     });
     first.into_iter().chain(rest).take(MOST).collect()
+}
+
+/// The lines to show for what was typed; the first one is what Enter opens. `home`: address and name.
+pub fn rows<'a>(q: &str, engine: usize, history: &'a [HistoryItem], home: impl Iterator<Item = (&'a str, &'a str)>, marks: &'a [Bookmark]) -> Vec<Value> {
+    let typed = q.trim();
+    use Kind::*;
+    let pages = history.iter().map(|h| (h.url.as_str(), h.title.as_str(), h.time, Seen));
+    let pages = pages.chain(home.map(|h| (h.0, h.1, 0, Home)));
+    let pages = pages.chain(marks.iter().map(|b| (b.url.as_str(), b.title.as_str(), 0, Mark)));
+    let engine = ENGINES[engine.min(3)];
+    let to = normalize(typed, engine.1);
+    let mut rows = vec![if to.starts_with(engine.1) && !may_open(typed) {
+        json!({"go": q, "text": typed, "more": format!("Search with {}", engine.0), "kind": "find"})
+    } else {
+        json!({"go": q, "text": bare(&to), "kind": "go"})
+    }];
+    let short = |s: &str| s.chars().take(200).collect::<String>();
+    for g in best(typed, pages, now()) {
+        let at = bare(&g.url);
+        if at == bare(&to) {
+            // that is what was typed
+            if rows[0]["kind"] == "go" {
+                rows[0]["more"] = json!(short(&g.title));
+            }
+            continue;
+        }
+        let kind = match g.kind {
+            Seen => "seen",
+            Home => "home",
+            Mark => "mark",
+        };
+        let (text, more) = if g.title.is_empty() { (at, "") } else { (g.title.as_str(), at) };
+        rows.push(json!({"go": g.url, "text": short(text), "more": short(more), "kind": kind, "seen": g.seen}));
+    }
+    rows
 }
 
 fn score(fit: f32, visits: u32, time: u64, now: u64, kind: Kind, front: bool) -> f32 {

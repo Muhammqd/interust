@@ -15,8 +15,10 @@ mod maker;
 mod front;
 mod guess;
 mod guesslist;
+mod banner;
 mod homelook;
 mod homepage;
+mod icons;
 mod import;
 mod lists;
 #[cfg(windows)]
@@ -33,14 +35,17 @@ mod opener;
 mod owner;
 mod passwords;
 mod signin;
+mod siteicon;
 mod screens;
 mod settings;
+mod shared;
 mod popups;
 mod sorting;
 mod stats;
 mod system;
 mod taken;
 mod translate;
+mod translate_ms;
 mod tray;
 mod update;
 mod values;
@@ -59,6 +64,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use shared::*;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tao::{
     event::{Event, WindowEvent},
@@ -85,12 +91,6 @@ const START_HTML: &str = include_str!("../assets/start.html");
 const PAGE_JS: &str = include_str!("../assets/page.js");
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon64.rgba");
 
-const ENGINES: [(&str, &str); 4] = [
-    ("DuckDuckGo", "https://duckduckgo.com/?q="),
-    ("Google", "https://www.google.com/search?q="),
-    ("Bing", "https://www.bing.com/search?q="),
-    ("Brave Search", "https://search.brave.com/search?q="),
-];
 const GROUP_COLORS: [&str; 8] = [
     "#8ab4f8", "#f28b82", "#fdd663", "#81c995", "#c58af9", "#78d9ec", "#ff8bcb", "#fcad70",
 ];
@@ -255,20 +255,6 @@ impl Default for Settings {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-struct HistoryItem {
-    url: String,
-    title: String,
-    time: u64,
-}
-#[derive(Serialize, Deserialize, Clone)]
-struct Bookmark {
-    url: String,
-    title: String,
-    /// "School / Biology"; empty: in none
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    folder: String,
-}
 /// The screen "Import from another browser".
 #[derive(Default)]
 struct Import {
@@ -283,8 +269,6 @@ struct Import {
     marks: HashSet<String>,
     pages: HashSet<(String, u64)>,
 }
-/// So many pages are remembered; then the oldest 500 go.
-const HISTORY: usize = 5000;
 /// So many lines of the history and the bookmarks are shown at once.
 const LINES: usize = 500;
 #[derive(Serialize, Clone)]
@@ -394,10 +378,6 @@ fn save_json<T: Serialize>(name: &str, v: &T) {
         let _ = fs::write(data_dir().join(name), s);
     }
 }
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
 // ============================================================ chromium flags
 
 static ARGS: OnceLock<String> = OnceLock::new();
@@ -521,37 +501,6 @@ fn theme_css(t: &Theme) -> String {
 }
 
 // ============================================================ small helpers
-
-fn normalize(input: &str, search: &str) -> String {
-    let s = input.trim();
-    if bridge::may_open(s) {
-        s.to_string()
-    } else if s.contains('.') && !s.contains(' ') {
-        format!("https://{s}")
-    } else {
-        let q: String = s
-            .bytes()
-            .map(|b| match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
-                b' ' => "+".to_string(),
-                _ => format!("%{:02X}", b),
-            })
-            .collect();
-        format!("{search}{q}")
-    }
-}
-
-fn host_of(u: &str) -> String {
-    let rest = match u.split_once("://") {
-        Some((_, r)) => r,
-        None => return String::new(),
-    };
-    let end = rest.find(|c: char| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
-    let auth = &rest[..end];
-    let auth = auth.rsplit('@').next().unwrap_or(auth);
-    let port = auth.rfind(']').unwrap_or(0); // the colons of [::1] are not a port's
-    auth[..auth[port..].find(':').map_or(auth.len(), |i| port + i)].to_lowercase()
-}
 
 fn descendants(sys: &System, root: u32) -> Vec<u32> {
     let mut out = Vec::new();
@@ -1616,6 +1565,7 @@ impl Browser {
         self.save_data();
         self.in_tray = true;
         self.window.set_visible(false);
+        native::moved();
         self.show_active();
         self.run_gc();
         self.check_minimized();
@@ -2386,7 +2336,7 @@ impl Browser {
                 self.to_home(i);
                 if let Some(t) = self.tabs.get_mut(i).filter(|t| t.home == Home::Own) {
                     t.left = Some(Instant::now());
-                    t.fwd = if bridge::may_open(&u) { u } else { String::new() };
+                    t.fwd = if may_open(&u) { u } else { String::new() };
                 }
                 self.tick_in(WAIT);
             }
@@ -2417,35 +2367,8 @@ impl Browser {
         if !self.settings.suggest || typed.is_empty() {
             return;
         }
-        use guess::Kind::*;
-        let pages = self.history.iter().map(|h| (h.url.as_str(), h.title.as_str(), h.time, Seen));
-        let pages = pages.chain(self.home.iter().map(|h| (h.url.as_str(), h.name.as_str(), 0, Home)));
-        let pages = pages.chain(self.bookmarks.iter().map(|b| (b.url.as_str(), b.title.as_str(), 0, Mark)));
-        let engine = ENGINES[self.settings.engine.min(3)];
-        let to = normalize(typed, engine.1);
-        let mut rows = vec![if to.starts_with(engine.1) && !bridge::may_open(typed) {
-            json!({"go": q, "text": typed, "more": format!("Search with {}", engine.0), "kind": "find"})
-        } else {
-            json!({"go": q, "text": guess::bare(&to), "kind": "go"})
-        }];
-        let short = |s: &str| s.chars().take(200).collect::<String>();
-        for g in guess::best(typed, pages, now()) {
-            let at = guess::bare(&g.url);
-            if at == guess::bare(&to) {
-                // that is what was typed
-                if rows[0]["kind"] == "go" {
-                    rows[0]["more"] = json!(short(&g.title));
-                }
-                continue;
-            }
-            let kind = match g.kind {
-                Seen => "seen",
-                Home => "home",
-                Mark => "mark",
-            };
-            let (text, more) = if g.title.is_empty() { (at, "") } else { (g.title.as_str(), at) };
-            rows.push(json!({"go": g.url, "text": short(text), "more": short(more), "kind": kind, "seen": g.seen}));
-        }
+        let home = self.home.iter().map(|h| (h.url.as_str(), h.name.as_str()));
+        let rows = guess::rows(q, self.settings.engine, &self.history, home, &self.bookmarks);
         native::guesses(q, &json!(rows));
     }
 
@@ -3840,7 +3763,7 @@ impl Browser {
         let (proxy, to) = (self.proxy.clone(), self.settings.translate_to.clone());
         let (key, region) = (self.settings.ms_key.clone(), self.settings.ms_region.clone());
         std::thread::spawn(move || {
-            let res = translate::translate(&key, &region, &to, &q);
+            let res = translate_ms::translate(&key, &region, &to, &q);
             let _ = proxy.send_event(UserEvent::TrDone(id, r, res));
         });
     }
@@ -4363,23 +4286,7 @@ impl Browser {
     }
 
     fn add_history(&mut self, url: &str, title: &str) {
-        if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() > 4000 {
-            return;
-        }
-        let t = now();
-        if let Some(last) = self.history.last_mut() {
-            if last.url == url {
-                last.title = title.to_string();
-                last.time = t;
-                self.data_dirty = true;
-                return;
-            }
-        }
-        self.history.push(HistoryItem { url: url.into(), title: title.into(), time: t });
-        if self.history.len() > HISTORY {
-            self.history.drain(0..500);
-        }
-        self.data_dirty = true;
+        self.data_dirty |= remember(&mut self.history, url, title);
     }
 
     /// A page finished loading: if settings changed since this tab was created, refresh
@@ -5956,7 +5863,10 @@ fn start() -> wry::Result<()> {
                 browser.apply_layout();
                 browser.check_minimized();
             }
-            Event::WindowEvent { event: WindowEvent::Moved(_), .. } => browser.pw_close(),
+            Event::WindowEvent { event: WindowEvent::Moved(_), .. } => {
+                browser.pw_close();
+                native::moved();
+            }
             Event::WindowEvent { event: WindowEvent::Focused(on), .. } => {
                 if on {
                     browser.check_minimized();

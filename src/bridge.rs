@@ -79,13 +79,6 @@ pub fn shown(u: &str) -> String {
     }
 }
 
-/// Whether what was typed is an address with a scheme that may be opened. `javascript://...`
-/// would run in the page that is open.
-pub fn may_open(u: &str) -> bool {
-    let s = u.split_once("://").map(|x| x.0.to_ascii_lowercase()).unwrap_or_default();
-    ["http", "https", "file", "chrome-extension", "edge"].contains(&s.as_str())
-}
-
 /// Whether a user script is meant for this address. `*` in the website part never reaches past
 /// it, so `*://*.bank.com/*` does not fit `https://evil.com/?x://a.bank.com/`. page.js's
 /// counterpart is `fits` in EXT_TEMPLATE.
@@ -163,7 +156,6 @@ mod tests {
         assert_eq!(shown("https://a.b/x@y?z@w"), "https://a.b/x@y?z@w");
         assert_eq!(shown("https://u:p@a.b?x"), "https://a.b?x");
         assert_eq!((shown("about:blank"), shown("data:text/html,x"), shown("blob:https://a.b/1")), (String::new(), String::new(), "blob:https://a.b/1".into()));
-        assert!(may_open("https://a.b") && may_open("FILE:///C:/a.pdf") && !may_open("javascript://%0aalert(1)") && !may_open("data://x") && !may_open("a.b"));
     }
 
     pub const FITS: &[(&str, &str, bool)] = &[

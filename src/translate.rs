@@ -1,10 +1,15 @@
 //! Page translation, two ways:
 //! - without a key, the page is opened through Google's public website translator;
 //! - with the user's own Microsoft Translator key, the text is translated in place.
-
-use std::time::Duration;
+//!
+//! Windows and Android both use this file.
 
 use serde_json::{json, Value};
+
+pub const LANGS: [(&str, &str); 16] = [
+    ("en", "English"), ("ar", "Arabic"), ("ckb", "Kurdish (Sorani)"), ("ku", "Kurdish (Kurmanji)"), ("fa", "Persian"), ("tr", "Turkish"), ("fr", "French"), ("es", "Spanish"),
+    ("de", "German"), ("ru", "Russian"), ("hi", "Hindi"), ("pt", "Portuguese"), ("it", "Italian"), ("ja", "Japanese"), ("ko", "Korean"), ("zh-CN", "Chinese"),
+];
 
 const MAX_ITEMS: usize = 100;
 const MAX_CHARS: usize = 12_000;
@@ -30,40 +35,24 @@ fn ms_code(lang: &str) -> &str {
     }
 }
 
-/// Translate with the user's own Microsoft Translator key (official API, v3.0).
-pub fn translate(key: &str, region: &str, to: &str, q: &[String]) -> Result<Vec<String>, String> {
-    ask(MS_URL, key, region, to, q)
+/// Asks Microsoft with the user's own key (official API, v3.0): address and body.
+pub fn ms_request(to: &str, q: &[String]) -> (String, String) {
+    (format!("{MS_URL}?api-version=3.0&to={}", ms_code(to)), Value::Array(q.iter().map(|s| json!({ "Text": s })).collect()).to_string())
 }
-
-fn ask(url: &str, key: &str, region: &str, to: &str, q: &[String]) -> Result<Vec<String>, String> {
-    let body = Value::Array(q.iter().map(|s| json!({ "Text": s })).collect()).to_string();
-    let mut req = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
-        .https_only(!cfg!(test)) // the user's key goes with it
-        .build()
-        .post(&format!("{url}?api-version=3.0&to={}", ms_code(to)))
-        .set("Content-Type", "application/json; charset=UTF-8")
-        .set("Ocp-Apim-Subscription-Key", key);
-    if !region.is_empty() {
-        req = req.set("Ocp-Apim-Subscription-Region", region);
+/// What it answered. Status 0: it could not be reached.
+pub fn ms_answer(status: u16, body: &str, n: usize) -> Result<Vec<String>, String> {
+    match status {
+        200 => {}
+        0 => return Err("Could not reach Microsoft Translator. Check the internet connection.".into()),
+        401 => return Err("Microsoft did not accept the key or region. Check both in Settings.".into()),
+        403 => return Err("Microsoft says the free monthly amount is used up, or the key has no access.".into()),
+        429 => return Err("Microsoft is receiving requests too quickly. Wait a minute.".into()),
+        c => return Err(format!("Microsoft Translator answered with error {c}.")),
     }
-    let res = req.send_string(&body).map_err(|e| match e {
-        ureq::Error::Status(401, _) => "Microsoft did not accept the key or region. Check both in Settings.".to_string(),
-        ureq::Error::Status(403, _) => "Microsoft says the free monthly amount is used up, or the key has no access.".to_string(),
-        ureq::Error::Status(429, _) => "Microsoft is receiving requests too quickly. Wait a minute.".to_string(),
-        ureq::Error::Status(c, _) => format!("Microsoft Translator answered with error {c}."),
-        ureq::Error::Transport(_) => "Could not reach Microsoft Translator. Check the internet connection.".to_string(),
-    })?;
-    res.into_string()
+    serde_json::from_str::<Value>(body)
         .ok()
-        .and_then(|b| serde_json::from_str::<Value>(&b).ok())
-        .and_then(|v| {
-            v.as_array()?
-                .iter()
-                .map(|x| x["translations"][0]["text"].as_str().map(str::to_string))
-                .collect::<Option<Vec<_>>>()
-        })
-        .filter(|v| v.len() == q.len())
+        .and_then(|v| v.as_array()?.iter().map(|x| x["translations"][0]["text"].as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
+        .filter(|v| v.len() == n)
         .ok_or_else(|| "Microsoft Translator sent an answer the browser does not understand.".to_string())
 }
 
@@ -136,26 +125,12 @@ mod tests {
     }
 
     #[test]
-    fn microsoft_request() {
-        use std::io::{Read, Write};
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/translate", l.local_addr().unwrap());
-        let h = std::thread::spawn(move || {
-            let (mut s, _) = l.accept().unwrap();
-            let mut got = String::new();
-            let mut b = [0u8; 4096];
-            while !got.contains("}]") {
-                let n = s.read(&mut b).unwrap();
-                got.push_str(&String::from_utf8_lossy(&b[..n]));
-            }
-            let body = r#"[{"translations":[{"text":"سڵاو","to":"ku"}]},{"translations":[{"text":"B","to":"ku"}]}]"#;
-            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
-            got
-        });
-        let r = ask(&url, "KEY", "westeurope", "ckb", &["ä".into(), "b".into()]).unwrap();
-        assert_eq!(r, ["سڵاو", "B"]);
-        let got = h.join().unwrap();
-        assert!(got.contains("to=ku") && got.contains("Ocp-Apim-Subscription-Region: westeurope"), "{got}");
-        assert!(got.contains(r#"[{"Text":"ä"},{"Text":"b"}]"#), "{got}");
+    fn microsoft_answers() {
+        let (u, b) = ms_request("ckb", &["ä\"".into()]);
+        assert!(u.starts_with("https://") && u.ends_with("&to=ku") && b == r#"[{"Text":"ä\""}]"#, "{u} {b}");
+        assert_eq!(ms_answer(200, r#"[{"translations":[{"text":"x"}]}]"#, 1).unwrap(), ["x"]);
+        for (c, b, n) in [(200, r#"[{"translations":[{"text":"x"}]}]"#, 2), (200, "junk", 1), (0, "", 1), (401, "", 1), (500, "", 1)] {
+            assert!(ms_answer(c, b, n).is_err());
+        }
     }
 }

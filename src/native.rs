@@ -22,7 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::form;
 use crate::homelook::{self, Place};
 use crate::fillbox;
-use crate::guesslist;
+use crate::{banner, guesslist};
+pub use crate::icons::*;
 use crate::menu;
 use crate::values;
 use crate::paint::{self, hex, mix, style, Canvas, Rgb, Style, R};
@@ -33,22 +34,15 @@ mod home;
 
 const SHIELD: &str = "M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z";
 const TRANSLATE: &str = "M12.87 15.07l-2.54-2.51.03-.03C12.07 10.62 13.31 8.41 14.07 6H17V4h-7V2H8v2H1v2h11.17C11.5 7.92 10.44 9.75 9 11.35 8.07 10.32 7.3 9.19 6.69 8h-2c.73 1.63 1.73 3.17 2.98 4.56l-5.09 5.02L4 19l5-5 3.11 3.11.76-2.04zM18.5 10h-2L12 22h2l1.12-3h4.75L21 22h2l-4.5-12zm-2.62 7l1.62-4.33L19.12 17h-3.24z";
-const DOTS: &str = "M10 6c0-1.1.9-2 2-2s2 .9 2 2-.9 2-2 2-2-.9-2-2zM10 12c0-1.1.9-2 2-2s2 .9 2 2-.9 2-2 2-2-.9-2-2zM10 18c0-1.1.9-2 2-2s2 .9 2 2-.9 2-2 2-2-.9-2-2z";
 // The signs are drawn, not written: so they look the same whatever fonts there are.
-const BACK: &str = "M19 12H5M11 6 5 12 11 18";
-const FORWARD: &str = "M5 12H19M13 6 19 12 13 18";
-const RELOAD: &str = "M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z";
-pub const STAR: &str = "M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z";
 const UP: &str = "M6 15.5 12 8.5 18 15.5z";
 /// a key
 pub const KEY: &str = "M12.65 10C11.83 7.67 9.61 6 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6c2.61 0 4.83-1.67 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z";
 const DOWN: &str = "M6 8.5 12 15.5 18 8.5z";
 const SOUND: &str = "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z";
-pub const CROSS: &str = "M7 7 17 17M17 7 7 17";
 const DASH: &str = "M6 12H18";
 const SQUARE: &str = "M7 7H17V17H7Z";
 const LINES: &str = "M5 5H19V19H5ZM5 9.7H19M5 14.3H19";
-const PLUS: &str = "M12 5V19M5 12H19";
 const GLASSES: &str = "M1.5 7.5H22.5V9.5H1.5ZM2 9h8.7v2.6c0 2.6-1.9 4.6-4.4 4.6S2 14.2 2 11.6zM13.3 9H22v2.6c0 2.6-1.9 4.6-4.3 4.6s-4.4-2-4.4-4.6z";
 const OPEN: &str = "M7 9.5 12 14.5 17 9.5z";
 const SHUT: &str = "M9.5 7 14.5 12 9.5 17z";
@@ -134,8 +128,6 @@ enum What {
     Pin,
     PopOpen,
     PopAlways,
-    UpdNow,
-    UpdLater,
     /// the saved passwords of this website
     PwKey,
     /// "Save password?"
@@ -294,7 +286,8 @@ struct Native {
     tight: bool,
     pop: Option<(Value, Instant, u64)>,
     upd: Option<(String, String)>,
-    upd_later: String,
+    /// "Later" was said to this version, and when
+    upd_later: Option<(String, Instant)>,
     fs_note: String,
     cards: Vec<Value>,
     cards_n: usize,
@@ -417,7 +410,7 @@ pub fn start(me: isize, send: impl Fn(String) + 'static) {
                 look: Look { w: 0, h: 0, scale: 0.0, full: false, note: false, mini: false, menu: false, setup: false, shelf: false, home: false },
                 t: Theme::default(), tabs: Vec::new(), groups: Vec::new(), f: Flags { zoom: 100, vol: 100, ..Default::default() },
                 mem: 0, items: Default::default(), hot: None, down: None, scroll: 0.0, scroll_max: 0.0, front: (0.0, 0.0),
-                vol_open: false, vol_drag: false, vol_at: Instant::now(), tight: false, pop: None, upd: None, upd_later: String::new(), fs_note: String::new(),
+                vol_open: false, vol_drag: false, vol_at: Instant::now(), tight: false, pop: None, upd: None, upd_later: None, fs_note: String::new(),
                 cards: Vec::new(), cards_n: 0, power: None, sites: Vec::new(), sites_raw: Value::Null, wall: None, wall_fit: None, film: None, dim: 0.3,
                 home_scroll: 0.0, home_h: 0.0, editing: false, drag: None, own: Default::default(), grid: Vec::new(), incog_r: None, bar_at: None, undo: false, edit_no: 0, home_err: String::new(), home_note: String::new(), font: HFONT::default(), font_q: HFONT::default(), brush: HBRUSH::default(), brush_q: HBRUSH::default(),
                 leave: None, was: HWND::default(), guess: None, unk: 0,
@@ -434,6 +427,33 @@ pub fn call(name: &str, v: &Value) {
         guess_end();
     }
     run(todo);
+    if matches!(name, "update" | "state") {
+        news();
+    }
+}
+
+/// The banner about a new version is there, or not.
+fn news() {
+    let got = with(|n| {
+        // (somebody who never closes Interust is asked again the next day)
+        let later = |v: &str| n.upd_later.as_ref().is_some_and(|l| l.0 == v && l.1.elapsed().as_secs() < 20 * 3600);
+        let u = n.upd.clone().filter(|u| !later(&u.0) && !n.look.setup);
+        u.map(|u| (n.me, n.bar, u, n.t.clone(), n.look.scale))
+    });
+    match got.flatten() {
+        Some((me, bar, (v, notes), t, s)) => banner::show(me, bar, &v, &notes, t, s, |yes| {
+            if yes {
+                run(vec![Do::Send(json!({"c": "restart"}))]);
+            } else {
+                with(|n| n.upd_later = n.upd.as_ref().map(|u| (u.0.clone(), Instant::now())));
+            }
+        }),
+        None => banner::close(),
+    }
+}
+/// The window of Interust has moved, or is not there any more.
+pub fn moved() {
+    banner::follow();
 }
 
 fn run(todo: Vec<Do>) {
@@ -566,6 +586,7 @@ pub fn layout(l: Look) {
         put(bar, 0, 0, l.w, t, t > 0);
     }
     refresh();
+    news();
 }
 
 /// Works out again where everything is, and paints it.
@@ -1156,12 +1177,6 @@ impl Native {
             }
             let r = from_right(paint::width("Open", st) + 20.0 * s);
             put(R::new(r.x, r.y + 3.0 * s, r.w, 28.0 * s), What::PopOpen, json!({"c": "popup_open"}), &format!("Open {} after all", p["to"].as_str().unwrap_or("")));
-        } else if let Some((ver, _)) = self.upd.as_ref().filter(|u| u.0 != self.upd_later) {
-            let _ = ver;
-            let r = from_right(paint::width("Later", st) + 20.0 * s);
-            put(R::new(r.x, r.y + 3.0 * s, r.w, 28.0 * s), What::UpdLater, Value::Null, "It is installed when you close Interust");
-            let r = from_right(paint::width("Restart now", st) + 20.0 * s);
-            put(R::new(r.x, r.y + 3.0 * s, r.w, 28.0 * s), What::UpdNow, json!({"c": "restart"}), "");
         }
         let note_w = self.note().map_or(0.0, |t| paint::width(&t, st).min(self.note_most()) + g);
         // what stands behind the address
@@ -1210,7 +1225,7 @@ impl Native {
         if let Some((p, _, _)) = &self.pop {
             return Some(format!("{}{}", if p["popup"] == true { "Popup blocked: " } else { "Redirect blocked: " }, p["to"].as_str().unwrap_or("")));
         }
-        self.upd.as_ref().filter(|u| u.0 != self.upd_later).map(|u| format!("Interust {} is ready", u.0))
+        None
     }
     fn vol_text(&self) -> String {
         if self.f.vol_no && self.f.vol > 100 {
@@ -1518,15 +1533,6 @@ impl Native {
                 }
                 return out;
             }
-            What::UpdLater => {
-                self.upd_later = self.upd.as_ref().map(|u| u.0.clone()).unwrap_or_default();
-                self.arrange();
-                self.edits_do();
-                unsafe {
-                    let _ = InvalidateRect(self.bar, None, false);
-                }
-                return Vec::new();
-            }
             What::PopOpen | What::PopAlways => self.pop = None,
             What::Site(n) if self.editing => return vec![Do::Form(n as i64)],
             What::Add | What::AddSite => return vec![Do::Form(-1)],
@@ -1609,7 +1615,7 @@ impl Native {
         for i in self.items[0].iter().rev().filter(|i| !i.what.of_tabs()) {
             self.draw_item(c, i);
         }
-        if let (Some(n), Some(first)) = (self.note(), self.items[0].iter().filter(|i| matches!(i.what, What::PwYes | What::PopOpen | What::UpdNow)).map(|i| i.r).next()) {
+        if let (Some(n), Some(first)) = (self.note(), self.items[0].iter().filter(|i| matches!(i.what, What::PwYes | What::PopOpen)).map(|i| i.r).next()) {
             let nw = paint::width(&n, style(13.0 * s)).min(self.note_most());
             c.text(&n, R::new(first.x - 6.0 * s - nw, first.y, nw, first.h), style(13.0 * s), t.muted);
         }
@@ -1775,13 +1781,11 @@ impl Native {
                 }
                 c.text(if self.f.pw_ask.as_ref().is_some_and(|p| p.2) { "Change" } else { "Save" }, r, style(13.0 * s).semi().center(), t.acct);
             }
-            What::PopOpen | What::PopAlways | What::UpdNow | What::UpdLater | What::PwNever => {
+            What::PopOpen | What::PopAlways | What::PwNever => {
                 let label = match i.what {
                     What::PwNever => "Never here",
                     What::PopOpen => "Open",
-                    What::PopAlways => "Always allow here",
-                    What::UpdNow => "Restart now",
-                    _ => "Later",
+                    _ => "Always allow here",
                 };
                 c.round(r, 8.0 * s, t.panel2);
                 c.text(label, r, style(13.0 * s).center(), if hot { t.acc } else { t.text });

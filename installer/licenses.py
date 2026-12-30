@@ -35,6 +35,8 @@ MORE = [("QuickJS-ng (MIT) https://github.com/quickjs-ng/quickjs", MIT.replace("
         ("Microsoft Edge WebView2 loader (BSD-3-Clause) https://www.nuget.org/packages/Microsoft.Web.WebView2", BSD.replace("WHO", "Microsoft Corporation")),
         ("HaGeZi's Pop-Up Ads list (GPL-3.0) https://github.com/hagezi/dns-blocklists", "GNU General Public License version 3, the same text as in LICENSE.txt. The list is in assets/popup-domains.txt of the source code, without its comments.")]
 
+if "android" in sys.argv[1]:  # run in the folder android
+    MORE = [("HaGeZi's Pop-Up Ads list and Multi LIGHT list (GPL-3.0) https://github.com/hagezi/dns-blocklists", "GNU General Public License version 3, the same text as in the file LICENSE. The lists are in assets/popup-domains.txt and assets/ad-domains.txt of the source code, without their comments.")]
 meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", sys.argv[1]]))
 pk = {p["id"]: p for p in meta["packages"]}
 nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
@@ -47,7 +49,7 @@ while todo:  # what is only needed to build is not inside the program
 texts = {}
 for i in sorted(seen, key=lambda i: pk[i]["name"]):
     p, d = pk[i], os.path.dirname(pk[i]["manifest_path"])
-    if p["name"] == "interust":
+    if p["name"] in ("interust", "interust-android"):
         continue
     name = f'{p["name"]} {p["version"]} ({p["license"] or "see below"}) {p["repository"] or ""}'.strip()
     found = sorted(f for f in os.listdir(d) if f.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT")) and os.path.isfile(os.path.join(d, f)))

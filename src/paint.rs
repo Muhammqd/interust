@@ -2,6 +2,7 @@
 //! Windows (DirectWrite, the same as in Edge), so every language and the right-to-left ones look as
 //! they do elsewhere. A picture is made only while a window is being painted; nothing stays in memory.
 
+use crate::icons::{self, Step};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -571,86 +572,15 @@ fn round_path(b: R, r: [f32; 4]) -> Option<tiny_skia::Path> {
     p.finish()
 }
 
-/// The path language of SVG, as far as the icons use it (all but arcs).
 fn svg_path(d: &str) -> Option<tiny_skia::Path> {
-    let b = d.as_bytes();
-    let mut i = 0;
     let mut p = PathBuilder::new();
-    let (mut x, mut y, mut sx, mut sy, mut cx, mut cy) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
-    let mut cmd = b'M';
-    let mut last = b' ';
-    let num = |i: &mut usize| -> Option<f32> {
-        while *i < b.len() && (b[*i] == b' ' || b[*i] == b',') {
-            *i += 1;
+    for s in icons::path(d)? {
+        match s {
+            Step::Move(x, y) => p.move_to(x, y),
+            Step::Line(x, y) => p.line_to(x, y),
+            Step::Curve([a, b, c, d, x, y]) => p.cubic_to(a, b, c, d, x, y),
+            Step::Close => p.close(),
         }
-        let s = *i;
-        let mut dot = false;
-        while *i < b.len() {
-            match b[*i] {
-                b'0'..=b'9' => {}
-                b'-' | b'+' if *i == s => {}
-                b'.' if !dot => dot = true,
-                _ => break,
-            }
-            *i += 1;
-        }
-        d[s..*i].parse().ok()
-    };
-    loop {
-        while i < b.len() && (b[i] == b' ' || b[i] == b',') {
-            i += 1;
-        }
-        if i >= b.len() {
-            break;
-        }
-        if b[i].is_ascii_alphabetic() {
-            cmd = b[i];
-            i += 1;
-            if cmd | 32 == b'z' {
-                p.close();
-                (x, y) = (sx, sy);
-                last = b'z';
-                continue;
-            }
-        }
-        let rel = cmd.is_ascii_lowercase();
-        let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
-        match cmd | 32 {
-            b'm' => {
-                (x, y) = (ox + num(&mut i)?, oy + num(&mut i)?);
-                (sx, sy) = (x, y);
-                p.move_to(x, y);
-                cmd = if rel { b'l' } else { b'L' };
-            }
-            b'l' => {
-                (x, y) = (ox + num(&mut i)?, oy + num(&mut i)?);
-                p.line_to(x, y);
-            }
-            b'h' => {
-                x = ox + num(&mut i)?;
-                p.line_to(x, y);
-            }
-            b'v' => {
-                y = oy + num(&mut i)?;
-                p.line_to(x, y);
-            }
-            b'c' | b's' => {
-                let (x1, y1) = if cmd | 32 == b'c' {
-                    (ox + num(&mut i)?, oy + num(&mut i)?)
-                } else if last == b'c' {
-                    (2.0 * x - cx, 2.0 * y - cy)
-                } else {
-                    (x, y)
-                };
-                (cx, cy) = (ox + num(&mut i)?, oy + num(&mut i)?);
-                (x, y) = (ox + num(&mut i)?, oy + num(&mut i)?);
-                p.cubic_to(x1, y1, cx, cy, x, y);
-                last = b'c';
-                continue;
-            }
-            _ => return None,
-        }
-        last = b' ';
     }
     p.finish()
 }

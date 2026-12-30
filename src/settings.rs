@@ -19,10 +19,7 @@ pub const PRESETS: [(&str, &str, &str, &str); 7] = [
     ("Rose", "#241520", "#f7e4ee", "#ff6fa8"),
     ("Light", "#f6f7f9", "#1f2328", "#1a73e8"),
 ];
-pub const LANGS: [(&str, &str); 16] = [
-    ("en", "English"), ("ar", "Arabic"), ("ckb", "Kurdish (Sorani)"), ("ku", "Kurdish (Kurmanji)"), ("fa", "Persian"), ("tr", "Turkish"), ("fr", "French"), ("es", "Spanish"),
-    ("de", "German"), ("ru", "Russian"), ("hi", "Hindi"), ("pt", "Portuguese"), ("it", "Italian"), ("ja", "Japanese"), ("ko", "Korean"), ("zh-CN", "Chinese"),
-];
+pub use crate::translate::LANGS;
 
 pub fn set(k: &str, v: Value) -> Act {
     Act::Send(json!({"c": "set", "k": k, "v": v}))

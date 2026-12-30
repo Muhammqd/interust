@@ -1,3 +1,7 @@
+0.29.0
+- New versions are now shown in a banner that comes down from the top, with what is new. Click Update, or Later.
+- Update restarts Interust with your tabs. Later installs it when you close Interust, or asks again the next day.
+
 0.28.0
 - New: suggestions while you type. Type "you" and YouTube comes up, from your history, your bookmarks and your home page. It works in the address bar and in the search box of the home page.
 - Pick one with the mouse, or with the arrow keys and Enter. Enter alone still opens or searches for exactly what you typed.

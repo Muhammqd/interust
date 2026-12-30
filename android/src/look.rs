@@ -1,0 +1,968 @@
+//! How it all looks: paints what is in `App`, and says what can be tapped where.
+
+use crate::app::{host, web, Act, App, Down, How, Line, Over, Set, Sheet, BAR, MOST_SITES, ROW};
+use crate::guess;
+use crate::icons::*;
+use crate::keys::site_name;
+use crate::news::{self, Step};
+use crate::pen::{Pen, Rgb, Side, Theme, ACCENTS, R, RED};
+use crate::shared::host_of;
+use crate::values::speed;
+
+const SHARE: &str = "M12 15V4M8 7.5 12 3.5 16 7.5M6 11H5V20H19V11H18";
+const COPY: &str = "M9 9H19V20H9ZM15 9V5H5V16H9";
+const WARN: &str = "M12 4 21 19.5H3ZM12 10V14.5M12 17V17.1";
+const HOUSE: &str = "M4.5 11 12 4.5 19.5 11M6.5 9.5V19.5H17.5V9.5";
+const STAR_LINE: &str = "M12 4 14.4 9 19.9 9.7 15.9 13.5 16.9 18.9 12 16.3 7.1 18.9 8.1 13.5 4.1 9.7 9.6 9Z";
+const BOOK: &str = "M7 4H17V20L12 16.2 7 20Z";
+const LOAD: &str = "M12 4V15M7.5 10.8 12 15.3 16.5 10.8M5 19.5H19";
+const GEAR: &str = "M4 7H11M17 7H20M4 17H7M13 17H20M17 7C17 8.7 15.7 10 14 10C12.3 10 11 8.7 11 7C11 5.3 12.3 4 14 4C15.7 4 17 5.3 17 7ZM13 17C13 18.7 11.7 20 10 20C8.3 20 7 18.7 7 17C7 15.3 8.3 14 10 14C11.7 14 13 15.3 13 17Z";
+const SCREEN: &str = "M4 5H20V16H4ZM9 20H15M12 16V20";
+const GLASSES: &str = "M3 11H21M6 11 7.5 5H16.5L18 11M10.5 15.5C10.5 17.4 9 19 7 19C5 19 3.5 17.4 3.5 15.5C3.5 13.6 5 12 7 12C9 12 10.5 13.6 10.5 15.5ZM20.5 15.5C20.5 17.4 19 19 17 19C15 19 13.5 17.4 13.5 15.5C13.5 13.6 15 12 17 12C19 12 20.5 13.6 20.5 15.5ZM10.5 15H13.5";
+const SHIELD: &str = "M12 3.5 5 6V11.5C5 16 8 19.3 12 20.5C16 19.3 19 16 19 11.5V6Z";
+const PEN: &str = "M5 19 5.8 15.2 15.8 5.2 18.8 8.2 8.8 18.2ZM13.8 7.2 16.8 10.2";
+const BIN: &str = "M5 7H19M9.5 7V4.5H14.5V7M7 7 8 20H16L17 7";
+const PAUSE: &str = "M9 6V18M15 6V18";
+const PLAY: &str = "M8 5.5 18 12 8 18.5Z";
+const UP: &str = "M6 14.5 12 8.5 18 14.5";
+const DOWN: &str = "M6 9.5 12 15.5 18 9.5";
+const TICK: &str = "M5 12.5 10 17.5 19 7.5";
+const UNDO: &str = "M8.5 5 4.5 9 8.5 13M4.5 9H14C17.5 9 19.5 11.3 19.5 14C19.5 16.7 17.5 19 14 19H9";
+const LEFT: &str = "M14.5 6 8.5 12 14.5 18";
+const RIGHT: &str = "M9.5 6 15.5 12 9.5 18";
+const PICTURE: &str = "M4 5H20V19H4ZM4 16 9 11 13 15 16 12 20 16M16 8.8V8.9";
+const KEY: &str = "M12.5 12H21M18 12V15.5M15 12V14.5M12.5 12C12.5 14.5 10.5 16.5 8 16.5C5.5 16.5 3.5 14.5 3.5 12C3.5 9.5 5.5 7.5 8 7.5C10.5 7.5 12.5 9.5 12.5 12Z";
+const EYE: &str = "M2.5 12C5 7.8 8.3 5.8 12 5.8C15.7 5.8 19 7.8 21.5 12C19 16.2 15.7 18.2 12 18.2C8.3 18.2 5 16.2 2.5 12ZM15 12C15 13.7 13.7 15 12 15C10.3 15 9 13.7 9 12C9 10.3 10.3 9 12 9C13.7 9 15 10.3 15 12Z";
+const TONGUE: &str = "M3 6H13M8 3.5V6M10.8 6C10.2 9.6 7.6 12.6 3.8 14.2M5.4 9C6.6 11.4 8.8 13.2 11.4 14.2M11.5 20.5L16 10L20.5 20.5M13 17.2H19";
+const PERSON: &str = "M16 8.5C16 10.7 14.2 12.5 12 12.5C9.8 12.5 8 10.7 8 8.5C8 6.3 9.8 4.5 12 4.5C14.2 4.5 16 6.3 16 8.5ZM4.5 20C5 16.8 8 15 12 15C16 15 19 16.8 19.5 20";
+const WHITE: Rgb = (255, 255, 255);
+
+type Hits = Vec<(R, Act)>;
+
+fn name_of(site: &str) -> &str {
+    crate::passwords::name(site)
+}
+fn color(h: &str, t: &Theme) -> Rgb {
+    let i = h.bytes().fold(7usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)) % ACCENTS.len();
+    if t.light { ACCENTS[i].2 } else { ACCENTS[i].1 }
+}
+fn letter(name: &str) -> String {
+    name.chars().find(|c| c.is_alphanumeric()).map_or("•".into(), |c| c.to_uppercase().collect())
+}
+/// Quick at first, then calm.
+fn ease(x: f32) -> f32 {
+    1.0 - (1.0 - x).powi(3)
+}
+pub fn size(b: u64) -> String {
+    match b as f64 {
+        b if b < 1e3 => format!("{b} B"),
+        b if b < 1e6 => format!("{:.0} KB", b / 1e3),
+        b if b < 1e9 => format!("{:.1} MB", b / 1e6),
+        b => format!("{:.2} GB", b / 1e9),
+    }
+}
+
+/// Where the text is typed, what stands there when it is empty, and what is typed.
+pub fn field(a: &App) -> Option<(R, &'static str, &str)> {
+    match a.over {
+        Over::Typing => Some((R::new(52.0, 8.0, a.w - 100.0, 40.0), "Search or enter an address", &a.typed)),
+        Over::None => a.find.as_ref().map(|f| (R::new(8.0, 8.0, a.w - 212.0, 40.0), "Find on this page", f.0.as_str())),
+        Over::Marks | Over::History | Over::Downs | Over::Keys => Some((R::new(16.0, BAR + 8.0, a.w - 32.0, 42.0), "Search", &a.query)),
+        _ => None,
+    }
+}
+/// Where the card of this tab is.
+pub fn card(a: &App, i: usize) -> Option<R> {
+    let n = if a.w > 600.0 { 4 } else { 2 };
+    let w = (a.w - 12.0 * (n + 1) as f32) / n as f32;
+    let h = (w * 1.2).min(a.h * 0.6).max(110.0) + 38.0;
+    (i < a.tabs.len()).then(|| R::new(12.0 + (i % n) as f32 * (w + 12.0), BAR + 12.0 + (i / n) as f32 * (h + 12.0) - a.scroll, w, h))
+}
+
+/// Paints all, and says what can be tapped where; later ones lie above earlier ones.
+pub fn view(a: &App) -> (Pen, Hits) {
+    let mut v = View { a, t: a.theme(), p: Pen::default(), hits: Vec::new() };
+    a.most.set(0.0);
+    if a.w < 1.0 {
+        return (v.p, v.hits);
+    }
+    if a.over == Over::None {
+        if a.tab().home {
+            v.home();
+        }
+        v.bar();
+        if a.sheet == Sheet::None && a.note.is_none() && !v.keys() {
+            v.offer();
+        }
+        if a.news_shown() {
+            v.news();
+        }
+    } else {
+        let e = ease(a.show);
+        v.p.fill(R::new(0.0, 0.0, a.w, a.h), v.t.bg);
+        if e < 1.0 {
+            v.p.pale(e);
+            v.p.shift(0.0, 26.0 * (1.0 - e));
+        }
+        match a.over {
+            Over::Typing => v.typing(),
+            Over::Tabs => v.tabs(),
+            _ => v.list(),
+        }
+        if e < 1.0 {
+            v.p.free();
+            v.p.free();
+        }
+    }
+    if a.sheet == Sheet::None {
+        v.note();
+    }
+    v.press();
+    if a.sheet != Sheet::None {
+        v.sheet();
+        v.press();
+    }
+    (v.p, v.hits)
+}
+
+struct View<'a> {
+    a: &'a App,
+    t: Theme,
+    p: Pen,
+    hits: Hits,
+}
+
+impl View<'_> {
+    fn hit(&mut self, r: R, act: Act) {
+        self.hits.push((r, act));
+    }
+    /// What the finger is on looks a little different.
+    fn press(&mut self) {
+        let Some(act) = self.a.pressed() else { return };
+        if matches!(act, Act::Nothing | Act::Close) && self.a.sheet != Sheet::None || *act == Act::Nothing {
+            return;
+        }
+        if let Some((r, _)) = self.hits.iter().rev().find(|h| h.1 == *act) {
+            let c = if r.w == r.h { r.h / 2.0 } else { (r.h / 2.0).min(14.0) };
+            self.p.round(*r, c, self.t.text, 0.09);
+        }
+    }
+    fn icon(&mut self, icon: &str, r: R, c: Rgb) {
+        let filled = [DOTS, RELOAD, STAR].contains(&icon);
+        self.p.icon(icon, r, c, if filled { 0.0 } else { 1.8 });
+    }
+    fn button(&mut self, r: R, icon: &str, act: Act) {
+        self.icon(icon, r.middle(24.0), self.t.text);
+        self.hit(r, act);
+    }
+    fn left(&mut self, s: &str, r: R, size: f32, c: Rgb) {
+        self.p.text(s, r, size, false, Side::Left, c);
+    }
+    /// Two lines of text in the middle of `r`, or one.
+    fn two(&mut self, a: &str, b: &str, r: R, ink: Rgb) {
+        if b.is_empty() {
+            return self.left(a, r, 16.0, ink);
+        }
+        let y = r.y + r.h / 2.0;
+        self.left(a, R::new(r.x, y - 21.0, r.w, 22.0), 16.0, ink);
+        self.left(b, R::new(r.x, y + 1.0, r.w, 20.0), 13.0, self.t.muted);
+    }
+    /// The logo of a website, or the first letter of its name.
+    fn logo(&mut self, h: &str, name: &str, r: R, ground: Rgb) {
+        self.p.round(r, r.h / 2.0, ground, 1.0);
+        if self.a.logos.contains(h) {
+            let i = r.middle(r.h * 0.6);
+            self.p.image(&format!("logo:{h}"), i, i.h * 0.2, 1.0);
+        } else {
+            self.p.text(&letter(name), r, r.h * 0.42, true, Side::Center, color(h, &self.t));
+        }
+    }
+    fn toggle(&mut self, x: f32, y: f32, on: bool) {
+        let r = R::new(x - 44.0, y - 12.0, 44.0, 24.0);
+        self.p.round(r, 12.0, if on { self.t.acc } else { self.t.line }, 1.0);
+        let k = R::new(if on { r.x + 22.0 } else { r.x + 2.0 }, r.y + 2.0, 20.0, 20.0);
+        self.p.round(k, 10.0, if on && !self.t.light { self.t.bg } else { WHITE }, 1.0);
+    }
+
+    // ---------------------------------------------------------------- page and home page
+
+    fn bar(&mut self) {
+        let (w, t, home) = (self.a.w, self.t, self.a.tab().home);
+        let tab = self.a.tab();
+        let all = R::new(0.0, 0.0, w, BAR);
+        if !home {
+            self.p.fill(all, t.panel);
+        }
+        self.hit(all, Act::Nothing);
+        if let Some(f) = &self.a.find {
+            self.p.round(R::new(8.0, 8.0, w - 212.0, 40.0), 20.0, t.panel2, 1.0);
+            let say = if f.0.is_empty() { String::new() } else if f.2 == 0 { "0".into() } else { format!("{}/{}", f.1, f.2) };
+            self.p.text(&say, R::new(w - 204.0, 0.0, 56.0, BAR), 13.0, false, Side::Center, t.muted);
+            self.button(R::new(w - 146.0, 4.0, 48.0, 48.0), UP, Act::FindNext(false));
+            self.button(R::new(w - 98.0, 4.0, 48.0, 48.0), DOWN, Act::FindNext(true));
+            return self.button(R::new(w - 50.0, 4.0, 48.0, 48.0), CROSS, Act::Close);
+        }
+        let ink = if home && self.a.set.wall > 0 && !self.a.private { WHITE } else { t.text };
+        if !home {
+            self.button(R::new(2.0, 4.0, 48.0, 48.0), HOUSE, Act::Home);
+            let b = R::new(52.0, 8.0, w - 52.0 - 96.0, 40.0);
+            self.p.round(b, 20.0, if t.light { t.panel2 } else { t.bg }, 1.0);
+            let safe = !tab.url.starts_with("http://");
+            let i = R::new(b.x + 12.0, b.y + 11.0, 18.0, 18.0);
+            let sign = if self.a.private { GLASSES } else if safe { GLOBE } else { WARN };
+            self.p.icon(sign, i, if safe { t.muted } else { RED }, 1.8);
+            self.left(&host(&tab.url), R::new(b.x + 38.0, b.y, b.w - 50.0, b.h), 15.0, t.text);
+            self.hit(b, Act::Address);
+            if tab.load < 100 {
+                self.p.fill(R::new(0.0, BAR - 2.5, w, 2.5), t.line);
+                self.p.fill(R::new(0.0, BAR - 2.5, w * tab.load.max(5) as f32 / 100.0, 2.5), t.acc);
+            } else if t.light {
+                self.p.fill(R::new(0.0, BAR - 1.0, w, 1.0), t.line);
+            }
+        }
+        let r = R::new(w - 96.0, 4.0, 48.0, 48.0);
+        self.p.frame(r.middle(21.0), 6.0, 1.9, ink);
+        let n = self.a.tabs.len();
+        self.p.text(&if n > 99 { ":D".into() } else { n.to_string() }, r, 12.0, true, Side::Center, ink);
+        self.hit(r, Act::Tabs);
+        let r = R::new(w - 48.0, 4.0, 48.0, 48.0);
+        self.icon(DOTS, r.middle(24.0), ink);
+        self.hit(r, Act::Menu);
+    }
+    fn home(&mut self) {
+        let (a, t) = (self.a, self.t);
+        let (w, h) = (a.w, a.h);
+        self.p.fill(R::new(0.0, 0.0, w, h), t.bg);
+        let wall = a.set.wall > 0 && !a.private;
+        if wall {
+            self.p.image(&format!("wall:{}", a.set.wall), R::new(0.0, 0.0, w, h), 0.0, 1.0);
+            self.p.round(R::new(0.0, 0.0, w, h), 0.0, (0, 0, 0), if a.set.soft { 0.38 } else { 0.1 });
+        } else {
+            let s = if t.light { 0.6 } else { 1.0 };
+            self.p.glow(0.0, h * 0.16, w * 1.05, t.acc, 0.22 * s);
+            self.p.glow(w, h * 0.92, w, if a.private { (0x6a, 0x3c, 0x9a) } else { (0x3c, 0x9a, 0x9a) }, 0.2 * s);
+        }
+        let ink = if wall { WHITE } else { t.text };
+        // on its side a phone is not high
+        let low = h < 420.0;
+        let y = if low { BAR - 6.0 } else { (h * 0.17).max(BAR + 8.0) };
+        let head = R::new(0.0, y, w, 56.0);
+        if a.private {
+            self.p.text("Incognito", head, 34.0, true, Side::Center, ink);
+        } else {
+            self.p.pair(("Inte", ink), ("rust", if wall && t.light { ACCENTS[a.set.accent % ACCENTS.len()].1 } else { t.acc }), head, 42.0);
+        }
+        let bw = (w - 40.0).min(560.0);
+        let b = R::new((w - bw) / 2.0, y + if low { 56.0 } else { 84.0 }, bw, 54.0);
+        self.p.round(b, 27.0, if t.light { t.panel } else { t.panel2 }, if wall { 0.88 } else { 1.0 });
+        if t.light && !wall {
+            self.p.frame(b, 27.0, 1.0, t.line);
+        }
+        self.icon(FIND, R::new(b.x + 17.0, b.y + 16.0, 22.0, 22.0), t.muted);
+        self.left("Search or enter an address", R::new(b.x + 50.0, b.y, b.w - 66.0, b.h), 16.0, t.muted);
+        self.hit(b, Act::Address);
+        let top = b.y + b.h + if low { 12.0 } else { 30.0 };
+        if a.private {
+            let r = R::new(b.x + 6.0, top, bw - 12.0, 50.0);
+            self.p.para("Pages are not kept in the history. Cookies go when you close all incognito tabs.", r, 14.0, t.muted);
+            let r = R::new(r.x, top + 56.0, r.w, 50.0);
+            return self.p.para("Websites, your provider and the owner of your network can still see what you do.", r, 14.0, t.muted);
+        }
+        let n = if w > 600.0 { 6 } else { 4 };
+        let cw = bw / n as f32;
+        let more = (a.sites.len() < MOST_SITES) as usize;
+        for i in 0..a.sites.len() + more {
+            let r = R::new(b.x + cw * (i % n) as f32, top + (i / n) as f32 * 100.0, cw, 94.0);
+            let c = R::new(r.x + (cw - 56.0) / 2.0, r.y + 4.0, 56.0, 56.0);
+            let ground = if t.light { t.panel } else { t.panel2 };
+            let name = R::new(r.x + 2.0, r.y + 64.0, cw - 4.0, 22.0);
+            if let Some(s) = a.sites.get(i) {
+                self.logo(&host(&s.url), &s.name, c, ground);
+                self.p.text(&s.name, name, 13.0, false, Side::Center, ink);
+                self.hit(r, Act::Site(i));
+            } else {
+                self.p.round(c, 28.0, ground, if wall { 0.6 } else { 0.5 });
+                self.icon(PLUS, c.middle(24.0), t.muted);
+                self.p.text("Add", name, 13.0, false, Side::Center, if wall { WHITE } else { t.muted });
+                self.hit(r, Act::AddSite);
+            }
+        }
+    }
+    fn note(&mut self) {
+        let Some(n) = &self.a.note else { return };
+        let (w, h, t) = (self.a.w, self.a.h, self.t);
+        let nw = (w - 24.0).min(520.0);
+        let r = R::new((w - nw) / 2.0, h - 66.0, nw, 52.0);
+        let (ground, ink) = if t.light { ((0x2f, 0x31, 0x35), WHITE) } else { (t.panel2, t.text) };
+        self.p.round(r, 14.0, ground, 1.0);
+        self.hit(r, Act::Nothing);
+        let more = if n.more.is_some() { 76.0 } else { 0.0 };
+        self.left(&n.text, R::new(r.x + 16.0, r.y, nw - 28.0 - more, r.h), 14.0, ink);
+        if let Some((name, act)) = &n.more {
+            let b = R::new(r.x + nw - 82.0, r.y + 4.0, 76.0, 44.0);
+            self.p.text(name, b, 14.0, true, Side::Center, if t.light { ACCENTS[self.a.set.accent % ACCENTS.len()].1 } else { t.acc });
+            self.hit(r, act.clone());
+        }
+    }
+
+    /// At the lower edge, above the keyboard: "Save the password?", or the ones that fit to the page.
+    fn keys(&mut self) -> bool {
+        let (a, t) = (self.a, self.t);
+        let ground = if t.light { t.panel } else { t.panel2 };
+        let w = (a.w - 16.0).min(520.0);
+        if let Some(k) = a.key_ask() {
+            let r = R::new((a.w - w) / 2.0, a.h - 128.0, w, 120.0);
+            self.p.round(r, 18.0, ground, 1.0);
+            self.p.frame(r.inset(0.5), 18.0, 1.0, t.line);
+            self.hit(r, Act::Nothing);
+            self.icon(KEY, R::new(r.x + 18.0, r.y + 21.0, 24.0, 24.0), t.acc);
+            let ask = if k.change { "Change the saved password?" } else { "Save the password?" };
+            let who = if k.user.is_empty() { site_name(&k.page) } else { format!("{}  ·  {}", k.user, site_name(&k.page)) };
+            self.two(ask, &who, R::new(r.x + 56.0, r.y + 8.0, w - 56.0 - 52.0, 50.0), t.text);
+            let x = R::new(r.x + w - 50.0, r.y + 6.0, 44.0, 44.0);
+            self.icon(CROSS, x.middle(20.0), t.muted);
+            self.hit(x, Act::KeyNo);
+            let bw = (w - 48.0) / 2.0;
+            let (n, y) = (R::new(r.x + 16.0, r.y + 66.0, bw, 42.0), R::new(r.x + 32.0 + bw, r.y + 66.0, bw, 42.0));
+            self.p.frame(n.inset(0.5), 21.0, 1.0, t.line);
+            self.p.text("Never here", n, 15.0, false, Side::Center, t.text);
+            self.hit(n, Act::KeyNever);
+            self.p.round(y, 21.0, t.acc, 1.0);
+            self.p.text(if k.change { "Change" } else { "Save" }, y, 15.0, true, Side::Center, if t.light { WHITE } else { t.bg });
+            self.hit(y, Act::KeySave);
+        } else if let Some((_, page, rows)) = a.key_offer() {
+            let r = R::new((a.w - w) / 2.0, a.h - 62.0, w, 54.0);
+            self.p.round(r, 27.0, ground, 1.0);
+            self.p.frame(r.inset(0.5), 27.0, 1.0, t.line);
+            self.icon(KEY, R::new(r.x + 18.0, r.y + 15.0, 24.0, 24.0), t.acc);
+            let (site, user) = &rows[0];
+            let (a1, b1) = if rows.len() > 1 { (format!("{} passwords", rows.len()), site_name(page)) } else { (if user.is_empty() { "Fill in the password".into() } else { user.clone() }, site_name(site)) };
+            self.two(&a1, &b1, R::new(r.x + 56.0, r.y, w - 56.0 - 92.0, r.h), t.text);
+            let b = R::new(r.x + w - 90.0, r.y + 6.0, 80.0, 42.0);
+            self.p.round(b, 21.0, t.acc, 1.0);
+            self.p.text(if rows.len() > 1 { "Choose" } else { "Fill in" }, b, 14.0, true, Side::Center, if t.light { WHITE } else { t.bg });
+            self.hit(r, if rows.len() > 1 { Act::KeyOffer } else { Act::KeyFill(0) });
+        } else {
+            return false;
+        }
+        true
+    }
+    /// "Translate this page?"
+    fn offer(&mut self) {
+        let (a, t) = (self.a, self.t);
+        let Some((from, to)) = a.tr_offer() else { return };
+        let w = (a.w - 16.0).min(520.0);
+        let r = R::new((a.w - w) / 2.0, a.h - 62.0, w, 54.0);
+        self.p.round(r, 27.0, if t.light { t.panel } else { t.panel2 }, 1.0);
+        self.p.frame(r.inset(0.5), 27.0, 1.0, t.line);
+        self.hit(r, Act::Nothing);
+        self.icon(TONGUE, R::new(r.x + 18.0, r.y + 15.0, 24.0, 24.0), t.acc);
+        let say = if from.is_empty() { format!("Into {to}") } else { format!("{from} to {to}") };
+        self.two("Translate this page?", &say, R::new(r.x + 54.0, r.y, w - 54.0 - 136.0, r.h), t.text);
+        let b = R::new(r.x + w - 134.0, r.y + 6.0, 88.0, 42.0);
+        self.p.round(b, 21.0, t.acc, 1.0);
+        self.p.text("Translate", b, 14.0, true, Side::Center, if t.light { WHITE } else { t.bg });
+        self.hit(b, Act::Translate);
+        let x = R::new(r.x + w - 46.0, r.y + 5.0, 44.0, 44.0);
+        self.icon(CROSS, x.middle(20.0), t.muted);
+        self.hit(x, Act::TranslateNo);
+    }
+    /// It comes down from the top: there is a new version.
+    fn news(&mut self) {
+        let (a, t) = (self.a, self.t);
+        let Some(i) = &a.news.info else { return };
+        let load = if let Step::Loads(p) = a.news.step { Some(p) } else { None };
+        let w = (a.w - 16.0).min(480.0);
+        let h = if load.is_some() { 74.0 } else { 134.0 };
+        let r = R::new((a.w - w) / 2.0, BAR + 8.0, w, h);
+        self.p.clip(R::new(0.0, if a.tab().home { 0.0 } else { BAR }, a.w, a.h));
+        self.p.shift(0.0, (ease(a.news.drop) - 1.0) * (h + 8.0 + if a.tab().home { BAR } else { 0.0 }));
+        self.p.round(r, 18.0, if t.light { t.panel } else { t.panel2 }, 1.0);
+        self.p.frame(r.inset(0.5), 18.0, 1.0, t.line);
+        self.hit(r, if load.is_some() { Act::Nothing } else { Act::NewsRead });
+        self.icon(LOAD, R::new(r.x + 18.0, r.y + 22.0, 24.0, 24.0), t.acc);
+        let text = R::new(r.x + 58.0, r.y + 9.0, w - 58.0 - 18.0, 50.0);
+        if let Some(p) = load {
+            self.two(&format!("Interust {} is on its way", i.version), if p < 100 { "Then Android asks you to confirm" } else { "Checking it" }, text, t.text);
+            let b = R::new(r.x + 58.0, r.y + h - 11.0, w - 76.0, 3.0);
+            self.p.round(b, 1.5, t.line, 1.0);
+            self.p.round(R::new(b.x, b.y, (b.w * p as f32 / 100.0).max(3.0), 3.0), 1.5, t.acc, 1.0);
+        } else {
+            let l = news::lines(&i.notes);
+            let mut say = l.first().map_or("Tap to read what is new", |x| x.trim_start_matches("New: ")).to_string();
+            if let Some(c) = say.get(..1).map(str::to_uppercase) {
+                say.replace_range(..1, &c);
+            }
+            self.two(&format!("Interust {} is out", i.version), &say, text, t.text);
+            let bw = (w - 48.0) / 2.0;
+            let (n, y) = (R::new(r.x + 16.0, r.y + 78.0, bw, 42.0), R::new(r.x + 32.0 + bw, r.y + 78.0, bw, 42.0));
+            self.p.frame(n.inset(0.5), 21.0, 1.0, t.line);
+            self.p.text("Later", n, 15.0, false, Side::Center, t.text);
+            self.hit(n, Act::NewsLater);
+            self.p.round(y, 21.0, t.acc, 1.0);
+            self.p.text("Update", y, 15.0, true, Side::Center, if t.light { WHITE } else { t.bg });
+            self.hit(y, Act::NewsGo);
+        }
+        self.p.free();
+        self.p.free();
+    }
+    /// All that is new, to read.
+    fn read_news(&mut self, e: f32) {
+        let (a, t) = (self.a, self.t);
+        let out = a.news.info.as_ref();
+        let own = news::own();
+        let l = news::lines(out.map_or(own.as_str(), |i| &i.notes));
+        let head = 58.0;
+        let most = ((a.h - head - 80.0) / 46.0).max(1.0) as usize;
+        let l = &l[..l.len().min(most)];
+        let r = self.ground(head + l.len() as f32 * 46.0 + 70.0, e);
+        let title = out.map_or(format!("New in Interust {}", a.version), |i| format!("Interust {} is out", i.version));
+        self.p.text(&title, R::new(r.x + 22.0, r.y + 12.0, r.w - 44.0, 34.0), 17.0, true, Side::Left, t.text);
+        for (i, x) in l.iter().enumerate() {
+            let y = r.y + head + i as f32 * 46.0;
+            self.p.round(R::new(r.x + 23.0, y + 7.0, 5.0, 5.0), 2.5, t.acc, 1.0);
+            self.p.para(x, R::new(r.x + 40.0, y, r.w - 62.0, 42.0), 14.0, t.text);
+        }
+        let y = r.y + r.h - 58.0;
+        let bw = (r.w - 48.0) / 2.0;
+        let (n, b) = (R::new(r.x + 16.0, y, bw, 42.0), R::new(r.x + 32.0 + bw, y, bw, 42.0));
+        let go = out.is_some() && matches!(a.news.step, Step::Out | Step::Asks);
+        self.p.frame(n.inset(0.5), 21.0, 1.0, t.line);
+        self.p.text(if go { "Later" } else { "Close" }, n, 15.0, false, Side::Center, t.text);
+        self.hit(n, if go { Act::NewsLater } else { Act::Close });
+        if go {
+            self.p.round(b, 21.0, t.acc, 1.0);
+            self.p.text("Update", b, 15.0, true, Side::Center, if t.light { WHITE } else { t.bg });
+            self.hit(b, Act::NewsGo);
+        }
+        self.p.free();
+    }
+
+    // ---------------------------------------------------------------- screens
+
+    fn head(&mut self, title: &str) {
+        let bar = R::new(0.0, 0.0, self.a.w, BAR);
+        self.p.fill(bar, self.t.panel);
+        self.hit(bar, Act::Nothing);
+        self.button(R::new(2.0, 4.0, 48.0, 48.0), BACK, Act::Close);
+        self.p.text(title, R::new(60.0, 0.0, self.a.w - 200.0, BAR), 18.0, true, Side::Left, self.t.text);
+    }
+    fn typing(&mut self) {
+        let (a, t) = (self.a, self.t);
+        let (w, h) = (a.w, a.h);
+        a.most.set((a.rows.len() as f32 * ROW + 16.0 - (h - BAR)).max(0.0));
+        self.p.clip(R::new(0.0, BAR, w, h - BAR));
+        for (i, r) in a.rows.iter().enumerate() {
+            let s = |k: &str| r[k].as_str().unwrap_or("");
+            let b = R::new(0.0, BAR + 8.0 + i as f32 * ROW - a.scroll, w, ROW);
+            if b.y > h || b.y + ROW < BAR {
+                continue;
+            }
+            let go = host(s("go"));
+            let c = R::new(12.0, b.y + 13.0, 34.0, 34.0);
+            if s("kind") != "find" && a.logos.contains(&go) {
+                self.logo(&go, "", c, t.panel2);
+            } else {
+                let icon = match s("kind") {
+                    "find" => FIND,
+                    "seen" => CLOCK,
+                    "mark" => BOOK,
+                    _ => GLOBE,
+                };
+                self.icon(icon, c.middle(22.0), t.muted);
+            }
+            self.two(s("text"), s("more"), R::new(58.0, b.y, w - 76.0, ROW), t.text);
+            self.hit(b, Act::Row(i));
+        }
+        self.p.free();
+        self.head("");
+        self.p.round(R::new(52.0, 8.0, w - 100.0, 40.0), 20.0, if t.light { t.panel2 } else { t.bg }, 1.0);
+        if !a.typed.is_empty() {
+            self.button(R::new(w - 48.0, 4.0, 48.0, 48.0), CROSS, Act::Empty);
+        }
+    }
+    fn tabs(&mut self) {
+        let (a, t) = (self.a, self.t);
+        let (w, h) = (a.w, a.h);
+        self.p.clip(R::new(0.0, BAR, w, h - BAR));
+        for (i, tab) in a.tabs.iter().enumerate() {
+            let Some(r) = card(a, i).filter(|r| r.y < h && r.y + r.h > BAR) else { continue };
+            let push = a.pushed(tab.id);
+            if push != 0.0 {
+                self.p.pale((1.0 - push.abs() / 260.0).max(0.15));
+                self.p.shift(push, 0.0);
+            }
+            self.p.round(r, 16.0, if t.light { t.panel } else { t.panel2 }, 1.0);
+            let hs = host(&tab.url);
+            let name = if tab.home || tab.url.is_empty() { "Home page" } else if tab.title.is_empty() { &hs } else { &tab.title };
+            let c = R::new(r.x + 9.0, r.y + 8.0, 24.0, 24.0);
+            if tab.home {
+                self.icon(HOUSE, c.middle(18.0), t.muted);
+            } else {
+                self.logo(&hs, &hs, c, t.bg);
+            }
+            self.left(name, R::new(r.x + 40.0, r.y, r.w - 40.0 - 40.0, 40.0), 13.0, t.text);
+            let b = R::new(r.x + 5.0, r.y + 38.0, r.w - 10.0, r.h - 43.0);
+            self.p.round(b, 12.0, t.bg, 1.0);
+            if tab.home {
+                self.p.pair(("Inte", t.text), ("rust", t.acc), b, 20.0);
+            } else {
+                self.p.text(&letter(&hs), b, 40.0, true, Side::Center, color(&hs, &t));
+                self.p.image(&format!("tab:{}", tab.id), b, 12.0, 1.0);
+            }
+            if i == a.active {
+                self.p.frame(r.inset(1.0), 15.0, 2.0, t.acc);
+            }
+            let x = R::new(r.x + r.w - 40.0, r.y, 40.0, 40.0);
+            self.icon(CROSS, x.middle(20.0), t.muted);
+            if push != 0.0 {
+                self.p.free();
+                self.p.free();
+            }
+            self.hit(r, Act::Tab(tab.id));
+            self.hit(x, Act::Shut(tab.id));
+        }
+        let last = card(a, a.tabs.len() - 1).map_or(0.0, |r| r.y + r.h + a.scroll);
+        a.most.set((last + 78.0 - h).max(0.0));
+        let y = last + 14.0 - a.scroll;
+        let (bw, l) = ((w - 36.0) / 2.0, [("Close all", BIN, Act::ShutAll), ("Reopen closed", UNDO, Act::Reopen)]);
+        for (i, (name, icon, act)) in l.into_iter().enumerate() {
+            let r = R::new(12.0 + i as f32 * (bw + 12.0), y, bw, 46.0);
+            self.p.frame(r.inset(0.5), 23.0, 1.0, t.line);
+            self.icon(icon, R::new(r.x + 16.0, r.y + 13.0, 20.0, 20.0), t.muted);
+            self.left(name, R::new(r.x + 44.0, r.y, r.w - 54.0, r.h), 14.0, t.text);
+            self.hit(r, act);
+        }
+        self.p.free();
+        let n = a.tabs.len();
+        self.head(&if n == 1 { "1 tab".into() } else { format!("{n} tabs") });
+        if !a.private {
+            self.button(R::new(w - 104.0, 4.0, 48.0, 48.0), GLASSES, Act::Private);
+        }
+        self.button(R::new(w - 52.0, 4.0, 48.0, 48.0), PLUS, Act::New);
+    }
+    fn list(&mut self) {
+        let (a, t) = (self.a, self.t);
+        let (w, h) = (a.w, a.h);
+        let top = if a.over == Over::Settings { BAR } else { BAR + 58.0 };
+        let end = a.lines.last().map_or(0.0, |l| l.0 + l.1);
+        a.most.set((end + 24.0 - (h - top)).max(0.0));
+        self.p.clip(R::new(0.0, top, w, h - top));
+        let first = a.lines.partition_point(|l| l.0 + l.1 < a.scroll);
+        for (y, lh, line) in a.lines[first..].iter().take_while(|l| l.0 < a.scroll + h - top) {
+            let r = R::new(0.0, top + y - a.scroll, w, *lh);
+            self.line(line, r);
+        }
+        self.p.free();
+        if top > BAR {
+            self.p.fill(R::new(0.0, BAR, w, 58.0), t.bg);
+            self.p.round(R::new(16.0, BAR + 8.0, w - 32.0, 42.0), 21.0, if t.light { t.panel } else { t.panel2 }, 1.0);
+            self.hit(R::new(0.0, BAR, w, 58.0), Act::Nothing);
+        }
+        self.head(match a.over {
+            Over::Marks => "Bookmarks",
+            Over::History => "History",
+            Over::Downs => "Downloads",
+            Over::Keys => "Passwords",
+            _ => "Settings",
+        });
+        if a.over == Over::History && !a.history.is_empty() {
+            self.button(R::new(w - 52.0, 4.0, 48.0, 48.0), BIN, Act::Set(Set::ClearHistory));
+        }
+    }
+    fn line(&mut self, line: &Line, r: R) {
+        let (a, t) = (self.a, self.t);
+        let at = R::new(66.0, r.y, r.w - 66.0 - 52.0, r.h);
+        let end = R::new(r.w - 52.0, r.y + (r.h - 48.0) / 2.0, 48.0, 48.0);
+        let c = R::new(16.0, r.y + (r.h - 36.0) / 2.0, 36.0, 36.0);
+        let ground = if t.light { t.panel } else { t.panel2 };
+        match line {
+            Line::Head(s) => self.p.text(s, R::new(18.0, r.y + 10.0, r.w - 36.0, 28.0), 13.0, true, Side::Left, t.acc),
+            Line::Empty(s) => self.p.para(s, R::new(28.0, r.y + 40.0, r.w - 56.0, 60.0), 15.0, t.muted),
+            Line::Mark(i) => {
+                let Some(m) = a.marks.get(*i) else { return };
+                let h = host(&m.url);
+                self.logo(&h, &m.title, c, ground);
+                self.two(&m.title, guess::bare(&m.url), at, t.text);
+                self.hit(r, Act::Open(m.url.clone()));
+                self.icon(DOTS, end.middle(22.0), t.muted);
+                self.hit(end, Act::MarkMenu(m.url.clone()));
+            }
+            Line::Visit(i) => {
+                let Some(v) = a.history.get(*i) else { return };
+                let h = host(&v.url);
+                self.logo(&h, &h, c, ground);
+                let name = if v.title.is_empty() { guess::bare(&v.url) } else { &v.title };
+                self.two(name, &format!("{}  ·  {}", a.clock_of(v.time), guess::bare(&v.url)), at, t.text);
+                self.hit(r, Act::Open(v.url.clone()));
+                self.icon(CROSS, end.middle(20.0), t.muted);
+                self.hit(end, Act::DropVisit(*i));
+            }
+            Line::Down(id) => {
+                if let Some(d) = a.downs.iter().find(|d| d.id == *id) {
+                    self.down(d, r);
+                }
+            }
+            Line::Key(i) => {
+                let Some((site, user)) = a.key(*i) else { return };
+                self.logo(&host(site), name_of(site), c, ground);
+                self.two(&site_name(site), if user.is_empty() { "(no user name)" } else { user }, at, t.text);
+                self.hit(r, Act::KeyMenu(site.clone(), user.clone()));
+                self.icon(DOTS, end.middle(22.0), t.muted);
+            }
+            Line::Never(s) => {
+                self.left(&site_name(s), R::new(20.0, r.y, r.w - 80.0, r.h), 15.0, t.text);
+                self.icon(CROSS, end.middle(20.0), t.muted);
+                self.hit(end, Act::KeyAsk(s.clone()));
+            }
+            Line::Set(s) => self.setting(*s, r),
+        }
+    }
+    fn down(&mut self, d: &Down, r: R) {
+        let t = self.t;
+        let c = R::new(16.0, r.y + 18.0, 38.0, 38.0);
+        self.p.round(c, 10.0, if t.light { t.panel } else { t.panel2 }, 1.0);
+        let kind: String = d.name.rsplit_once('.').map_or("FILE", |x| x.1).chars().take(4).collect();
+        self.p.text(&kind.to_uppercase(), c, 11.0, true, Side::Center, color(&kind, &t));
+        let of = if d.size > 0 { format!("{} of {}", size(d.got), size(d.size)) } else { size(d.got) };
+        let (say, icon, act) = match d.how {
+            How::Runs => (if d.speed > 0 { format!("{of}  ·  {}/s", size(d.speed)) } else { format!("{of}  ·  Starting") }, PAUSE, Act::DownStop(d.id)),
+            How::Waits => (format!("{of}  ·  Paused"), PLAY, Act::DownGo(d.id)),
+            How::Failed => (if d.why.is_empty() { "Stopped".into() } else { d.why.clone() }, RELOAD, Act::DownGo(d.id)),
+            How::Done => (format!("{}  ·  {}", size(d.got), host(&d.page)), DOTS, Act::DownMenu(d.id)),
+        };
+        let bar = d.how != How::Done;
+        let x = R::new(68.0, r.y, r.w - 68.0 - if bar { 104.0 } else { 56.0 }, r.h);
+        self.left(&d.name, R::new(x.x, r.y + if bar { 9.0 } else { 15.0 }, x.w, 22.0), 15.0, t.text);
+        self.left(&say, R::new(x.x, r.y + if bar { 31.0 } else { 37.0 }, x.w, 20.0), 13.0, if d.how == How::Failed { RED } else { t.muted });
+        if bar {
+            let b = R::new(x.x, r.y + 58.0, x.w, 4.0);
+            self.p.round(b, 2.0, t.line, 1.0);
+            let part = if d.size > 0 { (d.got as f32 / d.size as f32).clamp(0.0, 1.0) } else { 0.0 };
+            if part > 0.0 {
+                self.p.round(R::new(b.x, b.y, (b.w * part).max(4.0), 4.0), 2.0, if d.how == How::Runs { t.acc } else { t.muted }, 1.0);
+            }
+        }
+        self.hit(r, if d.how == How::Done { Act::DownOpen(d.id) } else { act.clone() });
+        let mut e = R::new(r.w - 54.0, r.y + 13.0, 48.0, 48.0);
+        if bar {
+            // it can be given up at any time
+            self.icon(CROSS, e.middle(24.0), t.text);
+            self.hit(e, Act::DownCancel(d.id));
+            e.x -= 48.0;
+        }
+        self.icon(icon, e.middle(24.0), t.text);
+        self.hit(e, act);
+    }
+    fn setting(&mut self, s: Set, r: R) {
+        let (a, t) = (self.a, self.t);
+        let x = &a.set;
+        let own;
+        let (name, say, on) = match s {
+            Set::Engine | Set::Theme | Set::Accent | Set::Zoom | Set::Limit | Set::Tongue | Set::TongueHow => {
+                let (l, i) = a.choices(s);
+                own = l.get(i).cloned().unwrap_or_default();
+                let name = match s {
+                    Set::Engine => "Search engine",
+                    Set::Theme => "Light or dark",
+                    Set::Accent => "Colour",
+                    Set::Zoom => "Size of the text",
+                    Set::Tongue => "Translate into",
+                    Set::TongueHow => "Pages in another language",
+                    _ => "Speed limit",
+                };
+                (name, own.as_str(), None)
+            }
+            Set::Suggest => ("Suggestions while you type", "From your own history and bookmarks", Some(x.suggest)),
+            Set::Default => ("Default browser", "Links in other apps open in Interust", None),
+            Set::Wall => ("Wallpaper", if x.wall > 0 { "Choose another picture" } else { "Choose a picture for the home page" }, None),
+            Set::WallOff => ("Remove the wallpaper", "", None),
+            Set::Soft => ("Soften the wallpaper", "Darker, so all is easy to read", Some(x.soft)),
+            Set::Ads => ("Block ads", "More than 100,000 known ad servers", Some(x.ads)),
+            Set::Trackers => ("Block trackers", "Servers that watch what you do on websites", Some(x.trackers)),
+            Set::Popups => ("Block popups", "And pages that take you to an ad", Some(x.popups)),
+            Set::Keys => ("Save and fill in passwords", "Locked by your phone, never from incognito", Some(x.keys)),
+            Set::KeysOpen => ("Passwords", "See, search and bring in passwords", None),
+            Set::KeysImport => ("Bring in passwords", "From a .csv file of Chrome or Interust on the PC", None),
+            Set::KeysClear => ("Delete all passwords", "", None),
+            Set::Forget => {
+                own = format!("{} websites", x.off.len() + x.allowed.len());
+                ("Forget the exceptions", own.as_str(), None)
+            }
+            Set::ClearHistory => ("Delete the history", "", None),
+            Set::ClearAll => ("Delete all browsing data", "You will be signed out everywhere", None),
+            Set::Desktop => ("Desktop websites", "Always ask for the version for computers", Some(x.desktop)),
+            Set::TongueKey => ("Microsoft Translator key", if x.tongue_key { "Saved. Pages are translated in place" } else { "Optional. Without it Google translates" }, None),
+            Set::Updates => ("Tell me about new versions", "Looks at GitHub a few times a day", Some(x.updates)),
+            Set::NewsLook => {
+                own = a.news_say();
+                ("Look for a new version", own.as_str(), None)
+            }
+            Set::About => {
+                own = format!("Version {}. Free, used at your own risk", a.version);
+                ("Interust for Android", own.as_str(), None)
+            }
+        };
+        let end = if on.is_some() { 80.0 } else { 20.0 };
+        let red = matches!(s, Set::ClearAll | Set::ClearHistory | Set::WallOff | Set::KeysClear);
+        self.two(name, say, R::new(20.0, r.y, r.w - 20.0 - end, r.h), if red { RED } else { t.text });
+        if let Some(on) = on {
+            self.toggle(r.w - 20.0, r.y + r.h / 2.0, on);
+        }
+        self.hit(r, Act::Set(s));
+    }
+
+    // ---------------------------------------------------------------- sheets
+
+    fn sheet(&mut self) {
+        let a = self.a;
+        let e = ease(a.rise);
+        let all = R::new(0.0, 0.0, a.w, a.h);
+        self.p.round(all, 0.0, (0, 0, 0), 0.5 * e);
+        self.hit(all, Act::Close);
+        let l = |s: &str, i: &'static str, act: Act| (s.to_string(), i, act);
+        match &a.sheet {
+            Sheet::None => {}
+            Sheet::Menu => self.menu(e),
+            Sheet::Ask(u) => self.choose("Open another app?", u, vec![l("Open", SHARE, Act::Yes), l("Stay here", CROSS, Act::Close)], e),
+            Sheet::Link(u, i) => {
+                let mut v = Vec::new();
+                if !u.is_empty() {
+                    v.push(l("Open in a new tab", PLUS, Act::LinkTab));
+                    if !a.private {
+                        v.push(l("Open in incognito", GLASSES, Act::LinkPrivate));
+                    }
+                }
+                v.extend([l("Copy the address", COPY, Act::Copy), l("Share", SHARE, Act::Share)]);
+                if !i.is_empty() {
+                    v.extend([l("Open the picture", PICTURE, Act::OpenImage), l("Save the picture", LOAD, Act::SaveImage)]);
+                }
+                self.choose(guess::bare(if u.is_empty() { i } else { u }), "", v, e);
+            }
+            Sheet::Site(i) => {
+                let Some(s) = a.sites.get(*i) else { return };
+                let mut v = vec![l("Open in a new tab", PLUS, Act::OpenTab(s.url.clone())), l("Change", PEN, Act::EditSite(*i))];
+                if *i > 0 {
+                    v.push(l("Move to the left", LEFT, Act::MoveSite(*i, -1)));
+                }
+                if i + 1 < a.sites.len() {
+                    v.push(l("Move to the right", RIGHT, Act::MoveSite(*i, 1)));
+                }
+                v.push(l("Remove", BIN, Act::DropSite(*i)));
+                self.choose(&s.name, guess::bare(&s.url), v, e);
+            }
+            Sheet::Mark(u) => {
+                let Some(m) = a.marks.iter().find(|m| m.url == *u) else { return };
+                let u = || u.clone();
+                let mut v = vec![l("Open in a new tab", PLUS, Act::OpenTab(u()))];
+                if !a.private {
+                    v.push(l("Open in incognito", GLASSES, Act::LinkPrivate));
+                }
+                v.extend([l("Copy the address", COPY, Act::Copy), l("Share", SHARE, Act::Share)]);
+                if !a.private {
+                    v.extend([l("Change", PEN, Act::EditMark(u())), l("Remove", BIN, Act::DropMark(u()))]);
+                }
+                self.choose(&m.title, guess::bare(&m.url), v, e);
+            }
+            Sheet::Down(id) => {
+                let Some(d) = a.downs.iter().find(|d| d.id == *id) else { return };
+                let done = d.how == How::Done;
+                let mut v = Vec::new();
+                if done {
+                    v.push(l("Open", PICTURE, Act::DownOpen(*id)));
+                }
+                v.extend([l("Copy the address", COPY, Act::Copy), l("Download again", RELOAD, Act::OpenTab(d.url.clone())), if done { l("Remove from this list", CROSS, Act::DownDrop(*id, false)) } else { l("Cancel the download", CROSS, Act::DownCancel(*id)) }]);
+                if done {
+                    v.push(l("Delete the file", BIN, Act::DownDrop(*id, true)));
+                }
+                self.choose(&d.name, &size(d.got), v, e);
+            }
+            Sheet::Save(d) => {
+                let say = format!("{}from {}", if d.size > 0 { format!("{}  ·  ", size(d.size)) } else { String::new() }, host(if web(&d.page) { &d.page } else { &d.url }));
+                let mut v = vec![l("Download", LOAD, Act::Save), l("Cancel", CROSS, Act::Close)];
+                if a.set.limit > 0 {
+                    v[0].0 = format!("Download, at most {}", speed(a.set.limit));
+                }
+                self.choose(&d.name, &say, v, e);
+            }
+            Sheet::Popup(u, h) => {
+                let s = crate::popups::site(h).to_string();
+                self.choose("This window was not opened", guess::bare(u), vec![l("Open it", PLUS, Act::PopupOpen), (format!("Always allow on {s}"), TICK, Act::PopupAlways), l("Keep it blocked", SHIELD, Act::Close)], e);
+            }
+            Sheet::Sure(s) => {
+                let (q, say) = if *s == Set::KeysClear { ("Delete all saved passwords?", "They cannot be brought back.") } else if *s == Set::ClearAll { ("Delete all browsing data?", "Bookmarks, passwords, downloads and settings stay.") } else { ("Delete the whole history?", "Bookmarks and open tabs stay.") };
+                self.choose(q, say, vec![l("Delete", BIN, Act::Yes), l("Cancel", CROSS, Act::Close)], e);
+            }
+            Sheet::Keys => {
+                let Some((_, page, rows)) = a.key_offer() else { return };
+                let v = rows.iter().enumerate().map(|(i, (site, user))| {
+                    let who = if user.is_empty() { "(no user name)" } else { user };
+                    (if site == page { who.to_string() } else { format!("{who}  ({})", site_name(site)) }, PERSON, Act::KeyFill(i))
+                }).collect();
+                self.choose("Sign in as", &site_name(page), v, e);
+            }
+            Sheet::Key(site, user) => {
+                let own = || (site.clone(), user.clone());
+                let shown = a.keys.shown.as_ref().filter(|s| s.0 == *site && s.1 == *user).map(|s| s.2.text());
+                let mut v = Vec::new();
+                if shown.is_none() {
+                    v.push(l("Show the password", EYE, Act::KeyShow(own().0, own().1)));
+                }
+                v.push(l("Copy the password", COPY, Act::KeyCopy(own().0, own().1)));
+                if !user.is_empty() {
+                    v.push(l("Copy the user name", PERSON, Act::KeyUser(own().0, own().1)));
+                }
+                v.extend([l("Open the website", GLOBE, Act::OpenTab(format!("{site}/"))), l("Delete", BIN, Act::KeyDrop(own().0, own().1))]);
+                let who = if user.is_empty() { site_name(site) } else { format!("{user}  ·  {}", site_name(site)) };
+                match shown {
+                    Some(p) => self.choose(p, &who, v, e),
+                    None => self.choose(&site_name(site), if user.is_empty() { "(no user name)" } else { user }, v, e),
+                }
+            }
+            Sheet::Import => {
+                let Some((_, c)) = &a.keys.import else { return };
+                let mut say = vec![format!("{} new", c.new)];
+                for (n, what) in [(c.other, "with another password"), (c.same, "already here"), (c.left, "not for websites")] {
+                    if n > 0 {
+                        say.push(format!("{n} {what}"));
+                    }
+                }
+                let mut v = Vec::new();
+                if c.new > 0 {
+                    v.push((if c.new == 1 { "Add the new one".into() } else { format!("Add the {} new ones", c.new) }, PLUS, Act::KeyImport(false)));
+                }
+                if c.other > 0 {
+                    let both = if c.new > 0 { "Add, and change" } else { "Change" };
+                    v.push((if c.other == 1 { format!("{both} the other one") } else { format!("{both} the {} others", c.other) }, PEN, Act::KeyImport(true)));
+                }
+                v.push(l("Cancel", CROSS, Act::Close));
+                self.choose("Bring in these passwords?", &say.join("  ·  "), v, e);
+            }
+            Sheet::Imported(n) => self.choose(&if *n == 1 { "1 password is here now".into() } else { format!("{n} passwords are here now") }, "Delete the file: anybody who has it can read them", vec![l("Delete the file", BIN, Act::KeyTrash), l("Not now", CROSS, Act::Close)], e),
+            Sheet::News => self.read_news(e),
+            Sheet::Pick(s) => {
+                let (names, now) = a.choices(*s);
+                let v = names.into_iter().enumerate().map(|(i, n)| (n, if i == now { TICK } else { "" }, Act::Choose(*s, i))).collect();
+                let title = match s {
+                    Set::Engine => "Search engine",
+                    Set::Theme => "Light or dark",
+                    Set::Accent => "Colour",
+                    Set::Zoom => "Size of the text on websites",
+                    Set::Tongue => "Translate into",
+                    Set::TongueHow => "Pages in another language",
+                    _ => "Speed limit for all downloads",
+                };
+                self.choose(title, "", v, e);
+            }
+        }
+    }
+    /// The ground of a sheet of this height; the place on it.
+    fn ground(&mut self, h: f32, e: f32) -> R {
+        let (w, sh) = (self.a.w, self.a.h);
+        let sw = (w - 12.0).min(520.0);
+        let r = R::new((w - sw) / 2.0, (sh - h - 6.0).max(4.0), sw, h);
+        self.p.shift(0.0, (1.0 - e) * (h + 6.0));
+        self.p.round(r, 22.0, if self.t.light { self.t.panel } else { self.t.panel2 }, 1.0);
+        self.hit(r, Act::Nothing);
+        r
+    }
+    fn choose(&mut self, title: &str, more: &str, l: Vec<(String, &'static str, Act)>, e: f32) {
+        let t = self.t;
+        let head = if more.is_empty() { 56.0 } else { 76.0 };
+        // many short ones go next to each other, and all fit on a phone that lies on its side
+        let one = 52.0f32;
+        let cols = if l.len() > 7 || head + l.len() as f32 * one + 20.0 > self.a.h { 2 } else { 1 };
+        let lines = l.len().div_ceil(cols);
+        let step = one.min((self.a.h - head - 24.0) / lines as f32);
+        let r = self.ground(head + lines as f32 * step + 12.0, e);
+        if title.chars().count() > 27 && matches!(self.a.sheet, Sheet::Key(..)) {
+            // a long password has to be read to its end
+            self.p.para(title, R::new(r.x + 22.0, r.y + 7.0, r.w - 44.0, 38.0), 14.0, t.text);
+        } else {
+            self.p.text(title, R::new(r.x + 22.0, r.y + 12.0, r.w - 44.0, 34.0), 17.0, true, Side::Left, t.text);
+        }
+        if !more.is_empty() {
+            self.left(more, R::new(r.x + 22.0, r.y + 43.0, r.w - 44.0, 22.0), 13.0, t.muted);
+        }
+        let w = r.w / cols as f32;
+        for (i, (name, icon, act)) in l.into_iter().enumerate() {
+            let b = R::new(r.x + (i % cols) as f32 * w, r.y + head + (i / cols) as f32 * step, w, step);
+            let mut dot = if icon == TICK { t.acc } else { t.muted };
+            if let Act::Choose(Set::Accent, i) = act {
+                dot = if t.light { ACCENTS[i].2 } else { ACCENTS[i].1 };
+                self.p.round(R::new(b.x + 24.0, b.y + (step - 18.0) / 2.0, 18.0, 18.0), 9.0, dot, 1.0);
+            }
+            if !icon.is_empty() && !(icon == TICK && matches!(act, Act::Choose(Set::Accent, _))) {
+                self.icon(icon, R::new(b.x + 22.0, b.y + (step - 22.0) / 2.0, 22.0, 22.0), dot);
+            }
+            let (x, size) = if cols > 1 { (50.0, 15.0) } else { (60.0, 16.0) };
+            self.p.text(&name, R::new(b.x + x, b.y, w - x - 8.0, step), size, icon == TICK, Side::Left, t.text);
+            self.hit(b, act);
+        }
+        self.p.free();
+    }
+    fn menu(&mut self, e: f32) {
+        let (a, t) = (self.a, self.t);
+        let tab = a.tab();
+        let page = !tab.home;
+        let mut l: Vec<(&str, &str, Act)> = vec![("New tab", PLUS, Act::New)];
+        if !a.private {
+            l.push(("Incognito", GLASSES, Act::Private));
+        }
+        l.extend([("Bookmarks", BOOK, Act::Go(Over::Marks)), ("History", CLOCK, Act::Go(Over::History)), ("Downloads", LOAD, Act::Go(Over::Downs))]);
+        if page {
+            l.extend([("Find on page", FIND, Act::Find), ("Desktop site", SCREEN, Act::Desktop), ("Share", SHARE, Act::Share), (if a.tr_is() { "Original" } else { "Translate" }, TONGUE, Act::Translate)]);
+        }
+        if a.private {
+            l.retain(|x| x.0 != "History");
+        } else {
+            l.extend([("Passwords", KEY, Act::Go(Over::Keys)), ("Settings", GEAR, Act::Go(Over::Settings))]);
+        }
+        let n = if a.w > 600.0 { 6 } else if l.len() > 8 && l.len() < 11 { 5 } else { 4 };
+        let lines = l.len().div_ceil(n) as f32;
+        let (top, shield) = if page { (62.0, if web(&tab.url) { 60.0 } else { 0.0 }) } else { (12.0, 0.0) };
+        let step = 78.0f32.min((a.h - top - shield - 54.0) / lines);
+        let r = self.ground(top + lines * step + shield + 44.0, e);
+        if page {
+            let on = a.starred();
+            let b = [(BACK, tab.back || tab.from != 0, Act::Back), (FORWARD, tab.fwd, Act::Fwd), (if on { STAR } else { STAR_LINE }, true, Act::Star), (COPY, true, Act::Copy), (if tab.load < 100 { CROSS } else { RELOAD }, true, Act::Reload)];
+            // (incognito writes nothing down, so it cannot keep a bookmark)
+            let b: Vec<_> = b.into_iter().filter(|x| !(a.private && x.2 == Act::Star)).collect();
+            let bw = (r.w - 16.0) / b.len() as f32;
+            for (i, (icon, can, act)) in b.into_iter().enumerate() {
+                let b = R::new(r.x + 8.0 + i as f32 * bw, r.y + 7.0, bw, 48.0);
+                self.icon(icon, b.middle(24.0), if icon == STAR { t.acc } else if can { t.text } else { t.line });
+                self.hit(b, if can { act } else { Act::Nothing });
+            }
+            self.p.fill(R::new(r.x + 16.0, r.y + top - 2.0, r.w - 32.0, 1.0), t.line);
+        }
+        let w = (r.w - 12.0) / n as f32;
+        for (i, (name, icon, act)) in l.into_iter().enumerate() {
+            let b = R::new(r.x + 6.0 + (i % n) as f32 * w, r.y + top + (i / n) as f32 * step, w, step);
+            let on = act == Act::Desktop && tab.desktop;
+            let c = R::new(b.x + (w - 40.0) / 2.0, b.y + (step - 62.0) / 2.0, 40.0, 40.0);
+            self.p.round(c, 20.0, if on { t.acc } else if t.light { t.panel2 } else { t.bg }, 1.0);
+            self.icon(icon, c.middle(22.0), if on { t.bg } else { t.text });
+            self.p.text(name, R::new(b.x, c.y + 42.0, w, 20.0), 12.0, false, Side::Center, t.text);
+            self.hit(b, act);
+        }
+        let mut y = r.y + top + lines * step + 4.0;
+        if shield > 0.0 {
+            let b = R::new(r.x, y, r.w, shield - 4.0);
+            self.p.fill(R::new(r.x + 16.0, y, r.w - 32.0, 1.0), t.line);
+            let on = !a.set.off.contains(&host_of(&tab.url)) && (a.set.ads || a.set.trackers);
+            self.icon(SHIELD, R::new(b.x + 20.0, b.y + 17.0, 24.0, 24.0), if on { t.acc } else { t.muted });
+            let say = if on { format!("{} ads and trackers stopped here", a.mem.2) } else { "Nothing is blocked here".into() };
+            self.two("Blocking on this website", &say, R::new(b.x + 58.0, b.y + 1.0, b.w - 130.0, b.h), t.text);
+            self.toggle(b.x + b.w - 18.0, b.y + b.h / 2.0, on);
+            self.hit(b, if a.set.ads || a.set.trackers { Act::Shield } else { Act::Go(Over::Settings) });
+            y += shield;
+        }
+        let (own, free, _) = a.mem;
+        if own > 0 {
+            let say = format!("Interust uses {own} MB (without the websites)  ·  {:.1} GB free", free as f32 / 1024.0);
+            self.p.text(&say, R::new(r.x + 10.0, y, r.w - 20.0, 26.0), 12.0, false, Side::Center, t.muted);
+        }
+        self.p.free();
+    }
+}

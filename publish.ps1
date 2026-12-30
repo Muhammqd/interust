@@ -1,6 +1,7 @@
 # Opened by publish.bat. The first time it also makes the project page and the secret key.
 # With -Page (update-page.bat) only README.md and its pictures are sent: no new version, nothing is built.
-param([switch]$Page)
+# With -Android (publish-android.bat) GitHub builds the Android app from the branch "android"; "main" stays as it is.
+param([switch]$Page, [switch]$Android)
 $ErrorActionPreference = 'Continue'   # the programs below write ordinary messages to the error stream
 $name = 'interust'
 Set-Location -LiteralPath $PSScriptRoot
@@ -13,7 +14,12 @@ function Refresh-Path {
 
 $v = [regex]::Match([IO.File]::ReadAllText("$PSScriptRoot/Cargo.toml"), '(?m)^version = "([0-9.]+)"').Groups[1].Value
 if (-not $v) { Stop-Here 'Cargo.toml has no version number.' }
-if (-not $Page -and ([IO.File]::ReadAllLines("$PSScriptRoot/WHATSNEW.txt"))[0].Trim() -ne $v) { Stop-Here "WHATSNEW.txt must begin with $v and say what is new." }
+if ($Android) {
+  $v = [regex]::Match([IO.File]::ReadAllText("$PSScriptRoot/android/Cargo.toml"), '(?m)^version = "([0-9.]+)"').Groups[1].Value
+  if (-not $v) { Stop-Here 'android/Cargo.toml has no version number.' }
+  if (([IO.File]::ReadAllLines("$PSScriptRoot/android/WHATSNEW.txt"))[0].Trim() -ne $v) { Stop-Here "android/WHATSNEW.txt must begin with $v and say what is new." }
+}
+if (-not $Page -and -not $Android -and ([IO.File]::ReadAllLines("$PSScriptRoot/WHATSNEW.txt"))[0].Trim() -ne $v) { Stop-Here "WHATSNEW.txt must begin with $v and say what is new." }
 
 # ---- the two programs this needs
 foreach ($p in @(@('git', 'Git.Git', 'Git'), @('gh', 'GitHub.cli', 'GitHub CLI'))) {
@@ -45,6 +51,9 @@ Write-Host ''
 if ($Page) {
   Write-Host "The text and the pictures of https://github.com/$repo will be changed."
   Write-Host 'The program stays as it is. Nobody gets an update from this.'
+} elseif ($Android) {
+  Write-Host "GitHub will build the Android app $v from this folder, at https://github.com/$repo"
+  Write-Host 'Everybody can see the code there and download the app. The Windows version stays as it is.'
 } else {
   Write-Host "Interust $v will be put on https://github.com/$repo"
   Write-Host 'Everybody can see the code there and download the setup.'
@@ -59,6 +68,7 @@ if ($LASTEXITCODE -ne 0) {
   if ($LASTEXITCODE -ne 0) { Stop-Here 'The project page could not be made.' }
 } elseif ($seen -ne 'PUBLIC') { Stop-Here "https://github.com/$repo is private, so nobody could download updates. Make it public in its Settings first." }
 
+if ($Android -and $seen -ne 'PUBLIC') { Stop-Here 'There is no project page yet. Open publish.bat first.' }
 if ($Page) {
   if ($seen -ne 'PUBLIC') { Stop-Here 'There is no project page yet. Open publish.bat first.' }
   $work = Join-Path ([IO.Path]::GetTempPath()) ('interust-' + [Guid]::NewGuid().ToString('N'))
@@ -89,12 +99,13 @@ if ($Page) {
 
 $tags = @(gh release list --repo $repo --limit 200 --json tagName --jq '.[].tagName')
 if ($LASTEXITCODE -ne 0) { Stop-Here 'GitHub could not be reached.' }
-if ($tags -contains "v$v") { Stop-Here "Version $v is already published. A new version needs a higher number in Cargo.toml and WHATSNEW.txt." }
+if (-not $Android -and $tags -contains "v$v") { Stop-Here "Version $v is already published. A new version needs a higher number in Cargo.toml and WHATSNEW.txt." }
 
 # ---- the secret key: updates are signed with it, and every Interust refuses updates without that signature
 $file = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Interust secret key.txt'
 $secrets = @(gh secret list --repo $repo --json name --jq '.[].name')
 if ($LASTEXITCODE -ne 0) { Stop-Here 'GitHub could not be reached.' }
+if ($Android -and $secrets -notcontains 'INTERUST_KEY') { Stop-Here 'The secret key is not at GitHub yet. Publish the Windows version once with publish.bat first.' }
 if ($secrets -notcontains 'INTERUST_KEY') {
   if (-not (Test-Path -LiteralPath $file)) {
     if ($tags.Count) { Stop-Here "The secret key is missing. Put the file 'Interust secret key.txt' back in your Documents folder and open publish.bat again. Without it, people who have Interust cannot get updates." }
@@ -114,20 +125,24 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ('interust-' + [Guid]::NewGuid().To
 $cred = @('-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', '-c', 'core.autocrlf=false', '-c', 'core.longpaths=true')
 git @cred clone --quiet --depth 1 "https://github.com/$repo.git" $work
 if ($LASTEXITCODE -ne 0) { Stop-Here 'The project could not be fetched from GitHub.' }
-git -C $work checkout --quiet -B main
+$branch = if ($Android) { 'android' } else { 'main' }
+$flow = if ($Android) { 'android.yml' } else { 'publish.yml' }
+git -C $work checkout --quiet -B $branch
 git -C $work rm -r --quiet --ignore-unmatch .
 if (-not (Test-Path -LiteralPath $work)) { New-Item -ItemType Directory $work | Out-Null }
-foreach ($x in 'Cargo.toml', 'Cargo.lock', 'build.rs', 'make-setup.bat', 'check-graphics.bat', 'check-graphics.ps1', 'publish.bat', 'publish.ps1', 'update-page.bat', 'README.md', 'HANDOFF.md', 'WHATSNEW.txt', 'LICENSE', '.gitignore', '.gitattributes', '.github', 'src', 'assets', 'vendor', 'installer') {
+foreach ($x in 'Cargo.toml', 'Cargo.lock', 'build.rs', 'make-setup.bat', 'check-graphics.bat', 'check-graphics.ps1', 'publish.bat', 'publish.ps1', 'publish-android.bat', 'update-page.bat', 'README.md', 'HANDOFF.md', 'WHATSNEW.txt', 'LICENSE', '.gitignore', '.gitattributes', '.github', 'src', 'assets', 'vendor', 'installer', 'android') {
   if (-not (Test-Path -LiteralPath "$PSScriptRoot/$x")) { Stop-Here "$x is missing. Unzip the whole project again." }
   Copy-Item -LiteralPath "$PSScriptRoot/$x" -Destination $work -Recurse -Force
 }
+if ($Android) { [IO.File]::WriteAllText("$work/android/built.txt", (Get-Date).ToUniversalTime().ToString('u')) }   # each time is a new build
 git @cred -C $work add -A
 git -C $work diff --cached --quiet
 if ($LASTEXITCODE -ne 0) {
   # GitHub's own hidden address, so that your e-mail address does not become public
-  git @cred -C $work -c "user.name=$login" -c "user.email=$id+$login@users.noreply.github.com" commit --quiet -m "Interust $v"
+  git @cred -C $work -c "user.name=$login" -c "user.email=$id+$login@users.noreply.github.com" commit --quiet -m "Interust $(if ($Android) { 'for Android ' })$v"
   if ($LASTEXITCODE -ne 0) { Stop-Here 'The files could not be packed.' }
-  git @cred -C $work push --quiet origin main
+  # (the branch "android" is made new from "main" each time, so it has to replace the old one)
+  if ($Android) { git @cred -C $work push --quiet --force origin android } else { git @cred -C $work push --quiet origin main }
   if ($LASTEXITCODE -ne 0) { Stop-Here 'The files could not be sent to GitHub.' }
 } else {
   gh workflow run publish.yml --repo $repo   # the same files again, after a build that failed
@@ -137,20 +152,26 @@ $sha = (git -C $work rev-parse HEAD | Out-String).Trim()
 
 # ---- waiting for the setup
 Write-Host ''
-Write-Host 'Sent. GitHub now makes the setup, which takes 10 to 20 minutes. You can close this window; it goes on without you.'
+Write-Host "Sent. GitHub now makes the $(if ($Android) { 'app, which takes about 5 to 10 minutes' } else { 'setup, which takes 10 to 20 minutes' }). You can close this window; it goes on without you."
 Start-Sleep -Seconds 20
 for ($i = 0; $i -lt 180; $i++) {
-  $run = (gh run list --repo $repo --workflow publish.yml --commit $sha --limit 1 --json status,conclusion,url --jq '.[] | [.status, .conclusion, .url] | @tsv' | Out-String).Trim() -split "`t"
+  $run = (gh run list --repo $repo --workflow $flow --commit $sha --limit 1 --json status,conclusion,url --jq '.[] | [.status, .conclusion, .url] | @tsv' | Out-String).Trim() -split "`t"
   if ($run[0] -eq 'completed') {
     if ($run[1] -eq 'success') {
       Write-Host ''
+      if ($Android) {
+        Write-Host "Interust for Android $v is ready." -ForegroundColor Green
+        Write-Host 'Open this address on your phone to download it:'
+        Write-Host "https://github.com/$repo/releases/download/android-test/Interust.apk"
+        exit 0
+      }
       Write-Host "Interust $v is published." -ForegroundColor Green
       Write-Host "The page to share: https://github.com/$repo"
       Write-Host "The setup: https://github.com/$repo/releases/latest/download/Interust-Setup.exe"
       if (Test-Path -LiteralPath $file) { Write-Host "Keep a copy of this file in a safe place, and never send it to anyone: $file" }
       exit 0
     }
-    Stop-Here "GitHub could not make the setup. Send Claude a picture of this page: $($run[-1])"
+    Stop-Here "GitHub could not make the $(if ($Android) { 'app' } else { 'setup' }). Send Claude a picture of this page: $($run[-1])"
   }
   Write-Host '.' -NoNewline
   Start-Sleep -Seconds 20

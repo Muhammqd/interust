@@ -203,7 +203,15 @@ impl Vault {
     }
     fn change<T>(&mut self, f: impl FnOnce(&mut Book) -> T) -> Result<T, String> {
         self.look();
-        let mut b = if self.locked { Book::default() } else { self.book()? };
+        // (it may have been only for a moment that it did not open)
+        let mut b = match self.book() {
+            Ok(b) => {
+                self.locked = false;
+                b
+            }
+            Err(_) if self.locked => Book::default(),
+            Err(e) => return Err(e),
+        };
         let r = f(&mut b);
         self.keep(b)?;
         Ok(r)
@@ -213,9 +221,22 @@ impl Vault {
         self.look();
         self.locked
     }
+    /// Tries once more, if they did not open.
+    #[allow(dead_code)]
+    pub fn again(&mut self) {
+        if self.is_locked() {
+            (self.locked, self.read) = (false, false);
+            self.look();
+        }
+    }
     /// All of them: address and user.
     pub fn all(&mut self) -> &[(String, String)] {
         self.look();
+        &self.keys
+    }
+    /// The same, if they were read already.
+    #[allow(dead_code)]
+    pub fn keys(&self) -> &[(String, String)] {
         &self.keys
     }
     pub fn never(&mut self) -> &[String] {
@@ -467,14 +488,34 @@ mod imp {
         take(o)
     }
 }
-/// (only for tests on other systems)
+#[cfg(not(windows))]
+pub type Turn = fn(&[u8]) -> Option<Vec<u8>>;
+/// On Android: what locks the file, and what opens it. Without it nothing is saved (except in tests).
+#[cfg(not(windows))]
+pub static LOCK: std::sync::OnceLock<(Turn, Turn)> = std::sync::OnceLock::new();
+/// Something else that is short and secret (on Android: the user's key for the translator).
+#[allow(dead_code)]
+pub fn lock(s: &str) -> Option<Vec<u8>> {
+    imp::shut(s.as_bytes())
+}
+#[allow(dead_code)]
+pub fn unlock(b: &[u8]) -> Option<String> {
+    String::from_utf8(imp::open(b)?).ok()
+}
 #[cfg(not(windows))]
 mod imp {
     pub fn shut(b: &[u8]) -> Option<Vec<u8>> {
-        Some([b"LOCK", b].concat())
+        match super::LOCK.get() {
+            Some(l) => (l.0)(b),
+            None => cfg!(test).then(|| [b"LOCK", b].concat()),
+        }
     }
     pub fn open(b: &[u8]) -> Option<Vec<u8>> {
-        b.strip_prefix(b"LOCK").map(<[u8]>::to_vec)
+        match super::LOCK.get() {
+            Some(l) => (l.1)(b),
+            None if cfg!(test) => b.strip_prefix(b"LOCK").map(<[u8]>::to_vec),
+            None => None,
+        }
     }
 }
 
@@ -577,6 +618,21 @@ mod tests {
         assert_eq!(std::fs::read(v.file.with_extension("old")).unwrap(), b"of another computer");
         v.save("https://a.com", "you", s("one"), 1).unwrap();
         assert_eq!(v.all().len(), 2);
+        // it does not open only for a moment: nothing is lost
+        let good = std::fs::read(&v.file).unwrap();
+        for again in [false, true] {
+            let mut w = Vault { file: v.file.clone(), ..Default::default() };
+            std::fs::write(&w.file, b"not now").unwrap();
+            assert!(w.is_locked());
+            std::fs::write(&w.file, &good).unwrap();
+            if again {
+                w.again();
+                assert_eq!((w.is_locked(), w.all().len()), (false, 2));
+            } else {
+                w.save("https://a.com", "you", s("two"), 1).unwrap();
+                assert_eq!((w.is_locked(), w.all().len()), (false, 2));
+            }
+        }
     }
 
     #[test]

@@ -13,12 +13,10 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::native::{x_of, y_of, Theme, CROSS, STAR};
+use crate::icons::{CLOCK, CROSS, FIND, GLOBE, STAR};
+use crate::native::{x_of, y_of, Theme};
 use crate::paint::{self, style, R};
 
-const FIND: &str = "M16.5 10.5C16.5 13.8 13.8 16.5 10.5 16.5C7.2 16.5 4.5 13.8 4.5 10.5C4.5 7.2 7.2 4.5 10.5 4.5C13.8 4.5 16.5 7.2 16.5 10.5ZM15 15 19.5 19.5";
-const CLOCK: &str = "M20 12C20 16.4 16.4 20 12 20C7.6 20 4 16.4 4 12C4 7.6 7.6 4 12 4C16.4 4 20 7.6 20 12ZM12 7.5V12L15 14";
-const GLOBE: &str = "M20 12C20 16.4 16.4 20 12 20C7.6 20 4 16.4 4 12C4 7.6 7.6 4 12 4C16.4 4 20 7.6 20 12ZM4 12H20M12 4C9 6.5 8.5 9.5 8.5 12C8.5 14.5 9 17.5 12 20C15 17.5 15.5 14.5 15.5 12C15.5 9.5 15 6.5 12 4";
 
 #[derive(Clone, Debug)]
 pub struct Row {

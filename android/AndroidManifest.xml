@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.muhammqd.interust">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- downloads go on in the background, and say so -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- to open a downloaded app; Android still asks the user -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!-- http:// websites need usesCleartextTraffic -->
+    <application
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:icon="@mipmap/icon"
+        android:label="Interust"
+        android:theme="@style/Window"
+        android:usesCleartextTraffic="true">
+
+        <meta-data android:name="android.webkit.WebView.MetricsOptOut" android:value="true" />
+
+        <activity
+            android:name=".Main"
+            android:configChanges="density|fontScale|keyboard|keyboardHidden|layoutDirection|locale|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+            <!-- what makes it a browser for Android -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.WEB_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- incognito: a program of its own beside the other, see Secret.java -->
+        <activity
+            android:name=".Secret"
+            android:configChanges="density|fontScale|keyboard|keyboardHidden|layoutDirection|locale|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+            android:exported="false"
+            android:label="Interust incognito"
+            android:launchMode="singleTask"
+            android:process=":secret"
+            android:taskAffinity=".secret"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- what Android says to an update of Interust -->
+        <receiver android:name=".Renew$Answer" android:exported="false" />
+
+        <service android:name=".Keep" android:exported="false" android:foregroundServiceType="dataSync" />
+        <service android:name=".Keep$Secret" android:exported="false" android:foregroundServiceType="dataSync" android:process=":secret" />
+    </application>
+</manifest>

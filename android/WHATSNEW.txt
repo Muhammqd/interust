@@ -1,0 +1,4 @@
+0.4.0
+- New: Interust tells you when there is a new version. Tap Update, or Later.
+- New: translate pages, from the menu. Interust also offers it when a page is in another language.
+- With your own free key for Microsoft Translator, apps like Facebook and YouTube can be translated, too.

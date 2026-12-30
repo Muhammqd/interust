@@ -475,3 +475,52 @@ His report: Interust-Setup.exe (9.6 MB) from GitHub was complete in the folder, 
 - On purpose: Enter alone always does what was typed; nothing is filled into the box by itself. No suggestions from a search engine, because that would send every letter to it.
 - Row 0 is what was typed. If nothing else fits, there is no list. The cross and Shift+Delete send `guess_del` (all visits of that page).
 - Test: /tmp/nt/q1.py.
+
+## Interust for Android 0.1.0 (folder android/), a first test version
+- He wants: low memory, about 70 % Rust, and to test on his Galaxy S24 Ultra. Order agreed: 1 basic browser (this one), 2 bookmarks, history, incognito, ad blocking, default browser, 3 downloads with the limit, passwords, 4 wallpaper, translator, updates.
+- **Shared with Windows**: `src/shared.rs` (addresses, history, search engines), `src/guess.rs` (suggestions, with `rows`), `src/icons.rs` (icons and the reader of their paths). They must stay free of Windows and Android. `android/src/lib.rs` takes them in by `#[path]`.
+- **Rust** (`android/src`): `app.rs` is the browser: tabs, bar, home page, menu, touch, rolling lists. `view()` paints and says at once what can be tapped. `pen.rs` writes the picture as a list of bytes in dp. `lib.rs`: `event` (JSON in, JSON out) and `draw`; a panic ends there.
+- **Java** (`android/java`, instead of Kotlin: no Kotlin library in the app, and it can be compiled here): `Main` carries out the answers (WebViews, the EditText, keyboard, other apps), `Paper` paints the list and passes on the finger. It decides nothing. Events that come while an answer is carried out wait in `waiting`.
+- Memory: no WebView before the first website; `AWAKE` = 3 pages stay in memory, the others sleep (saveState) and wake when looked at. Websites run in a process of Android's own whose memory no app may read, so the menu says "Interust itself".
+- Only http and https are opened. Other addresses (mailto:, intent:) ask first; components, selectors and permissions of an intent: are taken away. Popups without a tap are refused.
+- **Build**: `android/build.sh` with the SDK's own tools (aapt2, javac, d8, zipalign), no Gradle, no libraries. `.github/workflows/android.yml` runs it for the branch `android` and puts Interust.apk at the prerelease `android-test`. `publish-android.bat` (publish.ps1 -Android) sends the whole folder to that branch by force; `main`, and so the Windows version, is not touched. A prerelease is never "latest", so the Windows updater does not see it.
+- **Signature**: `key.py` makes the key and the certificate out of INTERUST_KEY, each time the same bytes (RFC 6979), so later versions install over earlier ones and there is no second secret. Never change its text "Interust for Android, signature of the app, 1", its dates or its name.
+- targetSdk 34 on purpose: from 35 on Android draws the window under the status bar and the keyboard has to be handled by hand.
+- Tests: `cargo test` in android/. In /tmp/and: `local.sh` (a whole APK with Ubuntu's android-sdk-platform-23, aapt2, dx), `fake/` + `try.sh` (the real Java and Rust on a small stand-in for Android, with pictures). NOT tested: a real Android, the .so made with the NDK, the GitHub build.
+- Known gaps: no downloads, no Google sign-in (Google refuses WebView), no location, camera or microphone, no TalkBack.
+
+## Interust for Android 0.2.0
+- He said of 0.1.0: "meh, nothing impressing", and wants **everything the Windows version has, except extensions**.
+- **There now**: ad, tracker and popup blocking, bookmarks with folders, history, incognito, default browser, downloads (pause, go on, limit), own sites with logos, wallpaper (picture), settings, light and dark, six colours, find on page, desktop site, size of the text, tabs as cards with pictures, swiping a tab away, swiping the address bar to change tabs, sheets and small animations.
+- **Still missing compared with Windows** (his wish, in this order): moving wallpaper, bringing data over from the PC (or a backup file), tab groups, volume boost, YouTube quality cap, script/fingerprint/cookie shields, sorting downloads into folders, several parts at once, downloading at night, memory settings, blob: downloads.
+- **New shared files**: `src/blocklist.rs` with `assets/ad-domains.txt` (HaGeZi Multi LIGHT, GPL-3.0; to renew: take the comments out, `LC_ALL=C sort -u`), `src/siteicon.rs`; `popups.rs`, `lists.rs` and `values.rs` are used by Android as they are. Windows does not use blocklist.rs yet: it needs WebResourceRequested there, which costs time for each request; measure first.
+- **Blocking**: `Page.shouldInterceptRequest` asks `Core.stops` from Android's own threads (lock `BLOCK` in lib.rs, apart from `APP`; about 2 microseconds). YouTube and Google are left alone, `src/phone.js` skips YouTube's ads instead.
+- **Popups**: a new window gets a WebView that nobody sees (`hidden` on both sides) until its first address is known (`leads`), then popups.rs decides. Empty after 2.5 s: it is shown.
+- **Incognito** is `Secret`, an activity in a process of its own (`:secret`) with its own WebView folder (`setDataDirectorySuffix`), which is deleted at the start and at the end; then the process ends. It reads bookmarks and settings and writes nothing.
+- **Downloads**: `Fetch` (one thread each, HttpURLConnection, MediaStore with is_pending), `Fetch.Pace` for the limit of all together, `Keep` is the foreground service. The list is in app.rs. A paused thread may still hang in a read, so it checks `stop` before each write; a new one may be on the same file already.
+- **Pictures**: `Shelf` (pictures of tabs in memory, at most 12; logos in files/logos; wall.jpg). pen.rs names them (`tab:5`, `logo:github.com`, `wall:3`).
+- Tests: `/tmp/and/try.sh Try|Hidden|Load` (Load needs `/tmp/and/srv/s.py`). Texts are found by what Paper draws.
+
+## Interust for Android 0.3.0
+- He said of 0.2.0: ad blocker, downloads, incognito and settings are good. He wanted passwords, and **cancelling a download**.
+- **Cancel**: X beside pause, `Act::DownCancel` -> `trash` -> `Fetch.cancel`. A thread still at work gets `discard` and deletes its own file at the end, since Rust may not know the file yet.
+- **Passwords**: `android/src/keys.rs` is what `signin.rs` is on Windows. `src/passwords.rs` (vault, CSV) is shared; Android gives it `LOCK` (lib.rs -> `Core.shut/open` -> `Safe.java`): a key in AndroidKeyStore locks a new second key each time, that one locks the file (AES-GCM). File: files/passwords.bin. If it does not open, it is tried again, and never overwritten without a copy (.old).
+- **In the page**: `keys::script()` cuts the password part out of `assets/page.js` and changes three places for phones (the unit test `the_part_of_the_page_fits` fails if page.js no longer fits). It speaks through `window.prompt('interust:pw', ...)`, caught in `onJsPrompt`. Main frame only, and the address is what WebView reports. A password is given only after a tap, with the address checked in Rust, in Java (`at`) and in the page.
+- **Showing and copying** needs the phone's lock (request 4, two minutes of grace, gone when leaving). FLAG_SECURE while one is shown; it is taken off only after coming back, because Android takes its picture for the list of apps while we go. Clipboard: marked sensitive, emptied after a minute.
+- Incognito can fill in, but keeps nothing and has no list. "Delete all browsing data" leaves passwords.
+- Tests: `/tmp/and/try.sh Pass`; page part in Chromium: `INTERUST_JS=/tmp/vt/phone-pw.js cargo test`, then `node /tmp/vt/pwphone.js`. Not tested: a real phone's key store and fingerprint.
+
+## Interust for Android 0.4.0
+- He said of 0.3.0: "it fully works". Asked for updates that **come down from the top with Update or Later**, and the translator. Next in the plan he agreed to: backup file from the PC (needs Windows 0.29.0), moving wallpaper; then tab groups, volume boost, YouTube quality, several parts at once, sorting downloads, privacy settings.
+- **Every new version**: number in `android/Cargo.toml` (and Cargo.lock) and in the first line of `android/WHATSNEW.txt` with what is new below. publish.ps1, a unit test and `android/news.py` all refuse if they differ. The first note is shown in the banner.
+- **Updates**: `android/src/news.rs` (when to look, banner, Later = 24 hours, kept in update.json), `Renew.java` (loads, SHA-256, same package and same signature as the running app, higher number, then PackageInstaller; Android asks the user). GitHub puts `android.json` beside Interust.apk at the release android-test. The address is built in by the workflow (INTERUST_REPO); a copy built elsewhere asks nobody. 0.3.0 and older do not know about it.
+- **Translator**: `android/src/tongue.rs`; the part in the page is cut out of page.js like the passwords. `src/translate.rs` is now shared and pure; asking Microsoft on Windows is in `src/translate_ms.rs`, on Android in `Main.tongue`. A page can forge messages, so: the offer is painted by Interust with fixed words, the user's key is used only for a website where Translate was tapped (or Always), at most 300,000 letters each time, and text goes into a new tab only right after a tap. The key is locked like the passwords (translator.bin).
+- Tests: `try.sh Newer` with `INTERUST_REPO=http://127.0.0.1:8955/upd`, `/tmp/vt/trphone.js`. Not tested: Android's real installer, Google's and Microsoft's real servers from the phone.
+
+## Interust for Windows 0.29.0
+- He wanted the update message of the phone on the PC, too. `src/banner.rs`: a layered popup window that comes down from the toolbar (`native::news`, `native::moved`), with up to three lines of what is new, Later and Update. It replaces the small text beside the address box. It follows the window, is hidden in full screen, minimised and in the tray (it looks every 400 ms while it is there), and does not exist without a new version.
+- Update = `restart` (the setup is downloaded already). Later = installed when Interust closes; somebody who never closes it is asked again after 20 hours.
+- 0.28.0 and older still show the small text for the update to 0.29.0; the banner is seen first with the version after it.
+- The Dwm calls for round corners only work since Windows 11; on Windows 10 it has square corners and an edge of its own. Not tested here: real Windows 11 look, over a real WebView2 page (the suggestions list, the same kind of window, works there).
+- Not in it yet: "Make a backup" for the phone.
+- Tests: v1.py, v2.py.

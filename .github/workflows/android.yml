@@ -1,0 +1,90 @@
+# Builds the Android app and puts it at the release "android-test". Started by publish-android.bat, which
+# sends the files to the branch "android"; the Windows version on "main" is not touched by it.
+#
+# Two jobs, so that the build, which runs the code of libraries, never sees the secret key.
+name: Android
+
+on:
+  push:
+    branches: [android]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: android
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      # where the app looks for new versions of itself
+      INTERUST_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Rust for phones
+        run: rustup target add aarch64-linux-android
+
+      - name: Test the Rust part
+        run: cargo test --locked --manifest-path android/Cargo.toml
+
+      - name: Build the app
+        run: bash android/build.sh
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: apk
+          path: android/out/unsigned.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: apk
+          path: built
+
+      - name: Sign
+        env:
+          INTERUST_KEY: ${{ secrets.INTERUST_KEY }}
+        run: |
+          d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+          python3 -I android/key.py "$d"
+          signer=$(ls -d "$ANDROID_HOME"/build-tools/* | grep -E '/[0-9.]+$' | sort -V | tail -1)/apksigner
+          "$signer" sign --min-sdk-version 26 --key "$d/key.pk8" --cert "$d/cert.pem" --out Interust.apk built/unsigned.apk
+          "$signer" verify --print-certs --min-sdk-version 26 Interust.apk
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(grep -m1 -oP '^version = "\K[0-9.]+' android/Cargo.toml)
+          title="Interust for Android $v (test)"
+          # the app reads android.json: is there a newer version, and is what it loaded really this file?
+          python3 -I android/news.py "$v" Interust.apk > android.json
+          notes="A test version for phones. Download Interust.apk on the phone and open it. The Windows version is under Releases, Latest."
+          # a "prerelease" is never the latest one, so Interust for Windows does not take it for an update
+          if gh release view android-test >/dev/null 2>&1; then
+            gh release upload android-test Interust.apk --clobber
+            gh release upload android-test android.json --clobber
+            gh release edit android-test --prerelease --title "$title" --notes "$notes"
+          else
+            gh release create android-test Interust.apk android.json --prerelease --latest=false --target "$GITHUB_SHA" --title "$title" --notes "$notes"
+          fi

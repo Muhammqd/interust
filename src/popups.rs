@@ -37,7 +37,7 @@ const LINK_TIME: Duration = Duration::from_secs(4);
 const JUMP_TIME: Duration = Duration::from_secs(3);
 const FRESH_TIME: Duration = Duration::from_secs(8);
 
-fn suffixes(host: &str) -> impl Iterator<Item = &str> {
+pub fn suffixes(host: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(host);
     std::iter::from_fn(move || {
         let now = rest?;
@@ -47,7 +47,11 @@ fn suffixes(host: &str) -> impl Iterator<Item = &str> {
 }
 
 fn in_list(d: &str) -> bool {
-    let b = LIST.as_bytes();
+    sorted_has(LIST, d)
+}
+/// Is there a line `d` in this sorted text?
+pub fn sorted_has(list: &str, d: &str) -> bool {
+    let b = list.as_bytes();
     let (mut lo, mut hi) = (0, b.len());
     while lo < hi {
         let mid = (lo + hi) / 2;
