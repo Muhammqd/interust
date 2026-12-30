@@ -47,7 +47,7 @@ Interust for Android has the same home page, and most of what the Windows versio
 - **Puts the bars where you want them.** At the top, or at the lower edge where your thumb reaches them.
 - **Downloads** can be paused, continued, cancelled and limited in speed.
 - **Tab groups**, with a name and a colour, so that many tabs stay in order.
-- **Loads large files in several parts at once**, and goes on where it stopped.
+- **Loads large files in several parts at once**, and goes on where it stopped, in the folder and at the hours that you choose.
 - **Saves your passwords**, locked by your phone. To see one, you need your fingerprint or PIN.
 - **Translates pages**, has incognito tabs, bookmarks, history, a wallpaper and a light and a dark look.
 - **Tells you when there is a new version**, and you choose whether to update.
