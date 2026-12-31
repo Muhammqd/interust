@@ -133,13 +133,37 @@ final class Paper extends View {
                 c.restoreToCount(was);
                 break;
             }
-            case 6: { // a soft light
-                float x = b.getFloat(), y = b.getFloat(), far = b.getFloat();
-                int color = b.getInt();
-                fill(Color.BLACK);
-                paint.setShader(new RadialGradient(x, y, Math.max(1, far), color, color & 0xffffff, Shader.TileMode.CLAMP));
-                c.drawCircle(x, y, far, paint);
-                paint.setShader(null);
+            case 6: { // the ground of the home page, with two soft lights
+                rect(b);
+                ground[0] = b.getInt();
+                for (int i = 1; i < 9; i += 4) {
+                    for (int k = 0; k < 3; k++) ground[i + k] = Float.floatToRawIntBits(b.getFloat());
+                    ground[i + 3] = b.getInt();
+                }
+                ground[9] = getWidth();
+                ground[10] = getHeight();
+                if (!moving || c.isHardwareAccelerated()) {
+                    lights(c);
+                    break;
+                }
+                // Without the graphics chip soft light is slow. While something moves in front of it a picture of it will do.
+                if (kept == null || !java.util.Arrays.equals(ground, keptOf)) {
+                    kept = null;
+                    try {
+                        kept = Bitmap.createBitmap(Math.max(1, getWidth()), Math.max(1, getHeight()), Bitmap.Config.RGB_565);
+                    } catch (OutOfMemoryError e) {
+                        lights(c);
+                        break;
+                    }
+                    Canvas k = new Canvas(kept);
+                    k.scale(dp, dp);
+                    lights(k);
+                    keptOf = ground.clone();
+                }
+                c.save();
+                c.scale(1 / dp, 1 / dp);
+                c.drawBitmap(kept, 0, 0, null);
+                c.restore();
                 break;
             }
             case 7:
@@ -168,9 +192,12 @@ final class Paper extends View {
                 c.drawText(rest, 0, rest.length(), box.left, y, text);
                 break;
             }
-            case 10: // all that follows is paler
-                c.saveLayerAlpha(0, 0, getWidth() / dp, getHeight() / dp, Math.round(b.getFloat() * 255));
+            case 10: { // all that follows in this box is paler
+                int pale = Math.round(b.getFloat() * 255);
+                rect(b);
+                c.saveLayerAlpha(box, pale);
                 break;
+            }
             case 11: { // a picture that fills its box
                 rect(b);
                 float corner = b.getFloat(), pale = b.getFloat();
@@ -196,6 +223,30 @@ final class Paper extends View {
                 break;
             default:
                 throw new IllegalStateException("op " + op);
+        }
+    }
+
+    private final int[] ground = new int[11];
+    private int[] keptOf;
+    private Bitmap kept;
+    private boolean moving;
+
+    /** Something moves, or it is still again. */
+    void moves(boolean on) {
+        moving = on;
+        if (!on) kept = null;
+    }
+
+    private void lights(Canvas c) {
+        fill(ground[0]);
+        c.drawRect(box, paint);
+        for (int i = 1; i < 9; i += 4) {
+            float x = Float.intBitsToFloat(ground[i]), y = Float.intBitsToFloat(ground[i + 1]), far = Math.max(1, Float.intBitsToFloat(ground[i + 2]));
+            int color = ground[i + 3];
+            fill(Color.BLACK);
+            paint.setShader(new RadialGradient(x, y, far, color, color & 0xffffff, Shader.TileMode.CLAMP));
+            c.drawCircle(x, y, far, paint);
+            paint.setShader(null);
         }
     }
 

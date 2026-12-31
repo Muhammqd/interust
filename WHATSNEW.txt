@@ -1,3 +1,7 @@
+0.29.1
+- Repaired: signing in to a website with Google, Apple, Facebook and others ended in a white page. The sign-in window now hands its result to the website, closes itself, and you are back where you were.
+- Tabs that wait for such a window are not put to sleep meanwhile.
+
 0.29.0
 - New versions are now shown in a banner that comes down from the top, with what is new. Click Update, or Later.
 - Update restarts Interust with your tabs. Later installs it when you close Interust, or asks again the next day.

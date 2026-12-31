@@ -1,11 +1,13 @@
 //! How it all looks: paints what is in `App`, and says what can be tapped where.
 
-use crate::app::{host, web, Act, App, Down, How, Line, Over, Set, Sheet, BAR, MOST_SITES, ROW};
+use crate::app::{host, web, Act, App, Down, How, Line, Over, Set, Sheet, BAR, LAYOUTS, LOW, MOST_SITES, ROW};
+use crate::groups::{Aim, COLORS, STRIP};
 use crate::guess;
 use crate::icons::*;
 use crate::keys::site_name;
 use crate::news::{self, Step};
-use crate::pen::{Pen, Rgb, Side, Theme, ACCENTS, R, RED};
+use crate::pen::{code, rgb, Pen, Rgb, Side, Theme, ACCENTS, PRESETS, R, RED};
+use crate::tint;
 use crate::shared::host_of;
 use crate::values::speed;
 
@@ -34,6 +36,9 @@ const PICTURE: &str = "M4 5H20V19H4ZM4 16 9 11 13 15 16 12 20 16M16 8.8V8.9";
 const KEY: &str = "M12.5 12H21M18 12V15.5M15 12V14.5M12.5 12C12.5 14.5 10.5 16.5 8 16.5C5.5 16.5 3.5 14.5 3.5 12C3.5 9.5 5.5 7.5 8 7.5C10.5 7.5 12.5 9.5 12.5 12Z";
 const EYE: &str = "M2.5 12C5 7.8 8.3 5.8 12 5.8C15.7 5.8 19 7.8 21.5 12C19 16.2 15.7 18.2 12 18.2C8.3 18.2 5 16.2 2.5 12ZM15 12C15 13.7 13.7 15 12 15C10.3 15 9 13.7 9 12C9 10.3 10.3 9 12 9C13.7 9 15 10.3 15 12Z";
 const TONGUE: &str = "M3 6H13M8 3.5V6M10.8 6C10.2 9.6 7.6 12.6 3.8 14.2M5.4 9C6.6 11.4 8.8 13.2 11.4 14.2M11.5 20.5L16 10L20.5 20.5M13 17.2H19";
+const GROUP: &str = "M4 4H10.5V10.5H4ZM13.5 4H20V10.5H13.5ZM4 13.5H10.5V20H4ZM13.5 13.5H20V20H13.5Z";
+const DROP: &str = "M12 3.5C9 7.5 6 10.6 6 14C6 17.4 8.7 20 12 20C15.3 20 18 17.4 18 14C18 10.6 15 7.5 12 3.5Z";
+const MOON: &str = "M19.5 14.5C15 16 9 12.5 9.5 4.5C5.5 6 3.5 10 4.5 14C5.8 19 10.5 21 14.5 19.8C17 19 18.7 17 19.5 14.5Z";
 const PERSON: &str = "M16 8.5C16 10.7 14.2 12.5 12 12.5C9.8 12.5 8 10.7 8 8.5C8 6.3 9.8 4.5 12 4.5C14.2 4.5 16 6.3 16 8.5ZM4.5 20C5 16.8 8 15 12 15C16 15 19 16.8 19.5 20";
 const WHITE: Rgb = (255, 255, 255);
 
@@ -45,6 +50,9 @@ fn name_of(site: &str) -> &str {
 fn color(h: &str, t: &Theme) -> Rgb {
     let i = h.bytes().fold(7usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)) % ACCENTS.len();
     if t.light { ACCENTS[i].2 } else { ACCENTS[i].1 }
+}
+fn title(t: &crate::app::Tab) -> String {
+    if t.home || t.url.is_empty() { "Home page".into() } else if t.title.is_empty() { host(&t.url) } else { t.title.clone() }
 }
 fn letter(name: &str) -> String {
     name.chars().find(|c| c.is_alphanumeric()).map_or("•".into(), |c| c.to_uppercase().collect())
@@ -65,21 +73,58 @@ pub fn size(b: u64) -> String {
 /// Where the text is typed, what stands there when it is empty, and what is typed.
 pub fn field(a: &App) -> Option<(R, &'static str, &str)> {
     match a.over {
-        Over::Typing => Some((R::new(52.0, 8.0, a.w - 100.0, 40.0), "Search or enter an address", &a.typed)),
+        Over::Typing => Some((R::new(52.0, if a.types_low() { a.h - BAR + 8.0 } else { 8.0 }, a.w - 100.0, 40.0), "Search or enter an address", &a.typed)),
         Over::None => a.find.as_ref().map(|f| (R::new(8.0, 8.0, a.w - 212.0, 40.0), "Find on this page", f.0.as_str())),
         Over::Marks | Over::History | Over::Downs | Over::Keys => Some((R::new(16.0, BAR + 8.0, a.w - 32.0, 42.0), "Search", &a.query)),
         _ => None,
     }
 }
-/// Where the card of this tab is.
-pub fn card(a: &App, i: usize) -> Option<R> {
+/// What the screen with the tabs consists of: the card of a tab, or the line above a group (both by their number).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Spot {
+    Tab(usize),
+    Group(usize),
+}
+/// Where they are, and where it all ends.
+pub fn spots(a: &App) -> (Vec<(Spot, R)>, f32) {
     let n = if a.w > 600.0 { 4 } else { 2 };
     let w = (a.w - 12.0 * (n + 1) as f32) / n as f32;
     let h = (w * 1.2).min(a.h * 0.6).max(110.0) + 38.0;
-    (i < a.tabs.len()).then(|| R::new(12.0 + (i % n) as f32 * (w + 12.0), BAR + 12.0 + (i / n) as f32 * (h + 12.0) - a.scroll, w, h))
+    let (mut l, mut y) = (Vec::new(), BAR + 12.0 - a.scroll);
+    for g in 0..=a.groups.len() {
+        let own = if g == 0 { None } else { Some(&a.groups[g - 1]) };
+        if own.is_some() {
+            l.push((Spot::Group(g - 1), R::new(12.0, y, a.w - 24.0, 46.0)));
+            y += 46.0 + 12.0;
+        }
+        if own.is_some_and(|g| g.folded) {
+            continue;
+        }
+        let mut k = 0usize;
+        for (i, _) in a.tabs.iter().enumerate().filter(|t| t.1.group == own.map_or(0, |g| g.id)) {
+            l.push((Spot::Tab(i), R::new(12.0 + (k % n) as f32 * (w + 12.0), y + (k / n) as f32 * (h + 12.0), w, h)));
+            k += 1;
+        }
+        y += k.div_ceil(n) as f32 * (h + 12.0);
+    }
+    (l, y - 12.0)
+}
+/// Where the card of this tab is, or the line of its group, if that is folded up.
+pub fn place(a: &App, i: usize) -> Option<R> {
+    let l = spots(a).0;
+    let own = a.tabs.get(i)?.group;
+    l.iter().find(|s| s.0 == Spot::Tab(i)).or_else(|| l.iter().find(|s| matches!(s.0, Spot::Group(g) if a.groups[g].id == own))).map(|s| s.1)
 }
 
 /// Paints all, and says what can be tapped where; later ones lie above earlier ones.
+/// What is at the right end of the address bar.
+#[derive(Clone, Copy, PartialEq)]
+enum Beside {
+    Nothing,
+    Reload,
+    Tabs,
+}
+
 pub fn view(a: &App) -> (Pen, Hits) {
     let mut v = View { a, t: a.theme(), p: Pen::default(), hits: Vec::new() };
     a.most.set(0.0);
@@ -101,7 +146,6 @@ pub fn view(a: &App) -> (Pen, Hits) {
         let e = ease(a.show);
         v.p.fill(R::new(0.0, 0.0, a.w, a.h), v.t.bg);
         if e < 1.0 {
-            v.p.pale(e);
             v.p.shift(0.0, 26.0 * (1.0 - e));
         }
         match a.over {
@@ -111,7 +155,8 @@ pub fn view(a: &App) -> (Pen, Hits) {
         }
         if e < 1.0 {
             v.p.free();
-            v.p.free();
+            // it comes out of the ground
+            v.p.round(R::new(0.0, 0.0, a.w, a.h), 0.0, v.t.bg, 1.0 - e);
         }
     }
     if a.sheet == Sheet::None {
@@ -190,10 +235,13 @@ impl View<'_> {
         let (w, t, home) = (self.a.w, self.t, self.a.tab().home);
         let tab = self.a.tab();
         let all = R::new(0.0, 0.0, w, BAR);
-        if !home {
-            self.p.fill(all, t.panel);
+        // (on a website nothing may lie there when its bars are at the lower edge)
+        if self.a.edges().0 > 0.0 {
+            if !home {
+                self.p.fill(all, t.panel);
+            }
+            self.hit(all, Act::Nothing);
         }
-        self.hit(all, Act::Nothing);
         if let Some(f) = &self.a.find {
             self.p.round(R::new(8.0, 8.0, w - 212.0, 40.0), 20.0, t.panel2, 1.0);
             let say = if f.0.is_empty() { String::new() } else if f.2 == 0 { "0".into() } else { format!("{}/{}", f.1, f.2) };
@@ -203,49 +251,161 @@ impl View<'_> {
             return self.button(R::new(w - 50.0, 4.0, 48.0, 48.0), CROSS, Act::Close);
         }
         let ink = if home && self.a.set.wall > 0 && !self.a.private { WHITE } else { t.text };
-        if !home {
-            self.button(R::new(2.0, 4.0, 48.0, 48.0), HOUSE, Act::Home);
-            let b = R::new(52.0, 8.0, w - 52.0 - 96.0, 40.0);
-            self.p.round(b, 20.0, if t.light { t.panel2 } else { t.bg }, 1.0);
-            let safe = !tab.url.starts_with("http://");
-            let i = R::new(b.x + 12.0, b.y + 11.0, 18.0, 18.0);
-            let sign = if self.a.private { GLASSES } else if safe { GLOBE } else { WARN };
-            self.p.icon(sign, i, if safe { t.muted } else { RED }, 1.8);
-            self.left(&host(&tab.url), R::new(b.x + 38.0, b.y, b.w - 50.0, b.h), 15.0, t.text);
-            self.hit(b, Act::Address);
-            if tab.load < 100 {
-                self.p.fill(R::new(0.0, BAR - 2.5, w, 2.5), t.line);
-                self.p.fill(R::new(0.0, BAR - 2.5, w * tab.load.max(5) as f32 / 100.0, 2.5), t.acc);
-            } else if t.light {
-                self.p.fill(R::new(0.0, BAR - 1.0, w, 1.0), t.line);
+        let (_, low) = self.a.edges();
+        let h = self.a.h;
+        // (behind the home page there may still be a page)
+        let back = if home { web(&tab.url) } else { true };
+        match self.a.layout() {
+            // one bar at the top
+            0 => {
+                let x = if home { 12.0 } else { 52.0 };
+                if !home {
+                    self.button(R::new(2.0, 4.0, 48.0, 48.0), HOUSE, Act::Home);
+                }
+                self.address(R::new(x, 8.0, w - x - 96.0, 40.0), Beside::Nothing);
+                self.loads(BAR - 2.5);
+                self.count(R::new(w - 96.0, 4.0, 48.0, 48.0), 21.0, ink);
+                self.dots(R::new(w - 48.0, 4.0, 48.0, 48.0), ink);
+            }
+            // two round buttons and the address between them
+            1 if low > 0.0 => {
+                let y = h - low;
+                self.hit(R::new(0.0, y, w, low), Act::Nothing);
+                if !home {
+                    self.p.fill(R::new(0.0, y, w, low), t.bg);
+                    self.loads(y);
+                }
+                // (on its side, or on a tablet, it stays a small group in the middle)
+                let all = w.min(560.0);
+                let (x, y) = ((w - all) / 2.0, y + 7.0);
+                let (l, r) = (R::new(x + 10.0, y, 46.0, 46.0), R::new(x + all - 56.0, y, 46.0, 46.0));
+                for c in [l, r] {
+                    self.glass(c);
+                }
+                self.icon(BACK, l.middle(23.0), if back { t.text } else { t.line });
+                self.hit(l.inset(-5.0), if back { Act::Back } else { Act::Nothing });
+                self.address(R::new(x + 64.0, y, all - 128.0, 46.0), Beside::Tabs);
+                self.dots(r, t.text);
+            }
+            l => {
+                if l == 3 {
+                    self.address(R::new(12.0, 8.0, w - 24.0, 40.0), Beside::Reload);
+                    self.loads(BAR - 2.5);
+                }
+                if l == 1 || low == 0.0 {
+                    return; // the keyboard is there
+                }
+                let y = h - LOW;
+                self.hit(R::new(0.0, h - low, w, low), Act::Nothing);
+                if !home {
+                    self.p.fill(R::new(0.0, h - low, w, low), t.panel);
+                    if t.light {
+                        self.p.fill(R::new(0.0, h - low, w, 1.0), t.line);
+                    }
+                }
+                if l == 2 {
+                    self.address(R::new(12.0, h - low + 7.0, w - 24.0, 40.0), Beside::Reload);
+                    self.loads(h - low);
+                }
+                let b = |i: usize| R::new(w / 5.0 * i as f32, y, w / 5.0, LOW);
+                let fwd = !home && tab.fwd;
+                for (i, icon, can, act) in [(0, BACK, back, Act::Back), (1, FORWARD, fwd, Act::Fwd), (2, if home { PLUS } else { HOUSE }, true, if home { Act::New } else { Act::Home })] {
+                    self.icon(icon, b(i).middle(24.0), if can { ink } else if home { t.muted } else { t.line });
+                    self.hit(b(i), if can { act } else { Act::Nothing });
+                }
+                self.count(b(3), 21.0, ink);
+                self.dots(b(4), ink);
             }
         }
-        let r = R::new(w - 96.0, 4.0, 48.0, 48.0);
-        self.p.frame(r.middle(21.0), 6.0, 1.9, ink);
+    }
+    /// The ground of what lies free on the home page or on a dark edge.
+    fn glass(&mut self, r: R) {
+        let t = self.t;
+        self.p.round(r, r.h / 2.0, if t.light { t.panel } else { t.panel2 }, 0.94);
+        if t.light {
+            self.p.frame(r.inset(0.5), r.h / 2.0, 1.0, t.line);
+        }
+    }
+    /// The address of the page. On the home page it is there to search.
+    fn address(&mut self, b: R, beside: Beside) {
+        let (t, tab) = (self.t, self.a.tab());
+        if tab.home || beside == Beside::Tabs {
+            self.glass(b);
+        } else {
+            self.p.round(b, b.h / 2.0, if t.light { t.panel2 } else { t.bg }, 1.0);
+        }
+        let safe = tab.home || !tab.url.starts_with("http://");
+        let i = R::new(b.x + 13.0, b.y + (b.h - 18.0) / 2.0, 18.0, 18.0);
+        let sign = if self.a.private { GLASSES } else if tab.home { FIND } else if safe { GLOBE } else { WARN };
+        self.p.icon(sign, i, if safe { t.muted } else { RED }, 1.8);
+        let right = if beside == Beside::Nothing || (tab.home && beside == Beside::Reload) { 14.0 } else { 46.0 };
+        let r = R::new(b.x + 39.0, b.y, b.w - 39.0 - right, b.h);
+        if tab.home {
+            self.left(if r.w > 196.0 { "Search or enter an address" } else { "Search" }, r, 15.0, t.muted);
+        } else {
+            self.left(&host(&tab.url), r, 15.0, t.text);
+        }
+        self.hit(b, Act::Address);
+        let r = R::new(b.x + b.w - 46.0, b.y - 4.0, 46.0, b.h + 8.0);
+        match beside {
+            Beside::Tabs => self.count(r, 20.0, t.text),
+            // load again, or stop
+            Beside::Reload if !tab.home => {
+                self.icon(if tab.load < 100 { CROSS } else { RELOAD }, r.middle(20.0), t.muted);
+                self.hit(r, Act::Reload);
+            }
+            _ => {}
+        }
+    }
+    /// How far the page is loaded.
+    fn loads(&mut self, y: f32) {
+        let (w, t, tab) = (self.a.w, self.t, self.a.tab());
+        if tab.home {
+            return;
+        }
+        if tab.load < 100 {
+            self.p.fill(R::new(0.0, y, w, 2.5), t.line);
+            self.p.fill(R::new(0.0, y, w * tab.load.max(5) as f32 / 100.0, 2.5), t.acc);
+        } else if t.light && y < BAR {
+            self.p.fill(R::new(0.0, y + 1.5, w, 1.0), t.line);
+        }
+    }
+    /// The number of tabs.
+    fn count(&mut self, r: R, size: f32, ink: Rgb) {
+        self.p.frame(r.middle(size), 6.0, 1.9, ink);
         let n = self.a.tabs.len();
         self.p.text(&if n > 99 { ":D".into() } else { n.to_string() }, r, 12.0, true, Side::Center, ink);
         self.hit(r, Act::Tabs);
-        let r = R::new(w - 48.0, 4.0, 48.0, 48.0);
+    }
+    fn dots(&mut self, r: R, ink: Rgb) {
         self.icon(DOTS, r.middle(24.0), ink);
         self.hit(r, Act::Menu);
     }
     fn home(&mut self) {
         let (a, t) = (self.a, self.t);
         let (w, h) = (a.w, a.h);
-        self.p.fill(R::new(0.0, 0.0, w, h), t.bg);
         let wall = a.set.wall > 0 && !a.private;
         if wall {
+            self.p.fill(R::new(0.0, 0.0, w, h), t.bg);
             self.p.image(&format!("wall:{}", a.set.wall), R::new(0.0, 0.0, w, h), 0.0, 1.0);
             self.p.round(R::new(0.0, 0.0, w, h), 0.0, (0, 0, 0), if a.set.soft { 0.38 } else { 0.1 });
         } else {
             let s = if t.light { 0.6 } else { 1.0 };
-            self.p.glow(0.0, h * 0.16, w * 1.05, t.acc, 0.22 * s);
-            self.p.glow(w, h * 0.92, w, if a.private { (0x6a, 0x3c, 0x9a) } else { (0x3c, 0x9a, 0x9a) }, 0.2 * s);
+            let second = if a.private { (0x6a, 0x3c, 0x9a) } else if a.set.theme == 3 { t.acc } else { (0x3c, 0x9a, 0x9a) };
+            self.p.glow(R::new(0.0, 0.0, w, h), t.bg, [(0.0, h * 0.16, w * 1.05, t.acc, 0.22 * s), (w, h * 0.92, w, second, 0.2 * s)]);
         }
         let ink = if wall { WHITE } else { t.text };
         // on its side a phone is not high
         let low = h < 420.0;
-        let y = if low { BAR - 6.0 } else { (h * 0.17).max(BAR + 8.0) };
+        let (over, under) = a.edges();
+        let y = if low {
+            over - 2.0
+        } else {
+            // many websites on a small phone: they begin higher, so that no bar lies on them
+            let n = if w > 600.0 { 6 } else { 4 };
+            let rows = if a.private { 1 } else { (a.sites.len() + (a.sites.len() < MOST_SITES) as usize).div_ceil(n) };
+            (h * 0.17).min(h - under - 174.0 - rows as f32 * 100.0).max(over + 12.0)
+        };
         let head = R::new(0.0, y, w, 56.0);
         if a.private {
             self.p.text("Incognito", head, 34.0, true, Side::Center, ink);
@@ -292,7 +452,7 @@ impl View<'_> {
         let Some(n) = &self.a.note else { return };
         let (w, h, t) = (self.a.w, self.a.h, self.t);
         let nw = (w - 24.0).min(520.0);
-        let r = R::new((w - nw) / 2.0, h - 66.0, nw, 52.0);
+        let r = R::new((w - nw) / 2.0, h - self.a.low() - 66.0, nw, 52.0);
         let (ground, ink) = if t.light { ((0x2f, 0x31, 0x35), WHITE) } else { (t.panel2, t.text) };
         self.p.round(r, 14.0, ground, 1.0);
         self.hit(r, Act::Nothing);
@@ -311,7 +471,7 @@ impl View<'_> {
         let ground = if t.light { t.panel } else { t.panel2 };
         let w = (a.w - 16.0).min(520.0);
         if let Some(k) = a.key_ask() {
-            let r = R::new((a.w - w) / 2.0, a.h - 128.0, w, 120.0);
+            let r = R::new((a.w - w) / 2.0, a.h - a.low() - 128.0, w, 120.0);
             self.p.round(r, 18.0, ground, 1.0);
             self.p.frame(r.inset(0.5), 18.0, 1.0, t.line);
             self.hit(r, Act::Nothing);
@@ -328,10 +488,10 @@ impl View<'_> {
             self.p.text("Never here", n, 15.0, false, Side::Center, t.text);
             self.hit(n, Act::KeyNever);
             self.p.round(y, 21.0, t.acc, 1.0);
-            self.p.text(if k.change { "Change" } else { "Save" }, y, 15.0, true, Side::Center, if t.light { WHITE } else { t.bg });
+            self.p.text(if k.change { "Change" } else { "Save" }, y, 15.0, true, Side::Center, t.ink);
             self.hit(y, Act::KeySave);
         } else if let Some((_, page, rows)) = a.key_offer() {
-            let r = R::new((a.w - w) / 2.0, a.h - 62.0, w, 54.0);
+            let r = R::new((a.w - w) / 2.0, a.h - a.low() - 62.0, w, 54.0);
             self.p.round(r, 27.0, ground, 1.0);
             self.p.frame(r.inset(0.5), 27.0, 1.0, t.line);
             self.icon(KEY, R::new(r.x + 18.0, r.y + 15.0, 24.0, 24.0), t.acc);
@@ -340,7 +500,7 @@ impl View<'_> {
             self.two(&a1, &b1, R::new(r.x + 56.0, r.y, w - 56.0 - 92.0, r.h), t.text);
             let b = R::new(r.x + w - 90.0, r.y + 6.0, 80.0, 42.0);
             self.p.round(b, 21.0, t.acc, 1.0);
-            self.p.text(if rows.len() > 1 { "Choose" } else { "Fill in" }, b, 14.0, true, Side::Center, if t.light { WHITE } else { t.bg });
+            self.p.text(if rows.len() > 1 { "Choose" } else { "Fill in" }, b, 14.0, true, Side::Center, t.ink);
             self.hit(r, if rows.len() > 1 { Act::KeyOffer } else { Act::KeyFill(0) });
         } else {
             return false;
@@ -352,7 +512,7 @@ impl View<'_> {
         let (a, t) = (self.a, self.t);
         let Some((from, to)) = a.tr_offer() else { return };
         let w = (a.w - 16.0).min(520.0);
-        let r = R::new((a.w - w) / 2.0, a.h - 62.0, w, 54.0);
+        let r = R::new((a.w - w) / 2.0, a.h - a.low() - 62.0, w, 54.0);
         self.p.round(r, 27.0, if t.light { t.panel } else { t.panel2 }, 1.0);
         self.p.frame(r.inset(0.5), 27.0, 1.0, t.line);
         self.hit(r, Act::Nothing);
@@ -361,7 +521,7 @@ impl View<'_> {
         self.two("Translate this page?", &say, R::new(r.x + 54.0, r.y, w - 54.0 - 136.0, r.h), t.text);
         let b = R::new(r.x + w - 134.0, r.y + 6.0, 88.0, 42.0);
         self.p.round(b, 21.0, t.acc, 1.0);
-        self.p.text("Translate", b, 14.0, true, Side::Center, if t.light { WHITE } else { t.bg });
+        self.p.text("Translate", b, 14.0, true, Side::Center, t.ink);
         self.hit(b, Act::Translate);
         let x = R::new(r.x + w - 46.0, r.y + 5.0, 44.0, 44.0);
         self.icon(CROSS, x.middle(20.0), t.muted);
@@ -371,38 +531,55 @@ impl View<'_> {
     fn news(&mut self) {
         let (a, t) = (self.a, self.t);
         let Some(i) = &a.news.info else { return };
-        let load = if let Step::Loads(p) = a.news.step { Some(p) } else { None };
         let w = (a.w - 16.0).min(480.0);
-        let h = if load.is_some() { 74.0 } else { 134.0 };
-        let r = R::new((a.w - w) / 2.0, BAR + 8.0, w, h);
-        self.p.clip(R::new(0.0, if a.tab().home { 0.0 } else { BAR }, a.w, a.h));
-        self.p.shift(0.0, (ease(a.news.drop) - 1.0) * (h + 8.0 + if a.tab().home { BAR } else { 0.0 }));
+        let loads = matches!(a.news.step, Step::Loads | Step::Checks);
+        let here = a.news.step == Step::Here;
+        let h = if loads { 84.0 } else { 134.0 };
+        // below the bar, or from the very top if there is none
+        let (bar, home) = (a.edges().0, a.tab().home);
+        let r = R::new((a.w - w) / 2.0, bar + 8.0, w, h);
+        self.p.clip(R::new(0.0, if home { 0.0 } else { bar }, a.w, a.h));
+        self.p.shift(0.0, (ease(a.news.drop) - 1.0) * (h + 8.0 + if home { bar } else { 0.0 }));
         self.p.round(r, 18.0, if t.light { t.panel } else { t.panel2 }, 1.0);
         self.p.frame(r.inset(0.5), 18.0, 1.0, t.line);
-        self.hit(r, if load.is_some() { Act::Nothing } else { Act::NewsRead });
+        self.hit(r, Act::NewsRead);
         self.icon(LOAD, R::new(r.x + 18.0, r.y + 22.0, 24.0, 24.0), t.acc);
         let text = R::new(r.x + 58.0, r.y + 9.0, w - 58.0 - 18.0, 50.0);
-        if let Some(p) = load {
-            self.two(&format!("Interust {} is on its way", i.version), if p < 100 { "Then Android asks you to confirm" } else { "Checking it" }, text, t.text);
-            let b = R::new(r.x + 58.0, r.y + h - 11.0, w - 76.0, 3.0);
-            self.p.round(b, 1.5, t.line, 1.0);
-            self.p.round(R::new(b.x, b.y, (b.w * p as f32 / 100.0).max(3.0), 3.0), 1.5, t.acc, 1.0);
-        } else {
-            let l = news::lines(&i.notes);
-            let mut say = l.first().map_or("Tap to read what is new", |x| x.trim_start_matches("New: ")).to_string();
-            if let Some(c) = say.get(..1).map(str::to_uppercase) {
-                say.replace_range(..1, &c);
+        if loads {
+            // no question any more, only how far it is
+            let (got, all) = a.news_far();
+            let say = if a.news.step == Step::Checks { "Checking the file".into() } else if all > 0 { format!("{} of {}", size(got), size(all)) } else { size(got) };
+            self.two(&format!("Downloading Interust {}", i.version), &say, R::new(text.x, text.y, text.w - 34.0, text.h), t.text);
+            let b = R::new(r.x + 18.0, r.y + 68.0, w - 36.0, 4.0);
+            self.p.round(b, 2.0, t.line, 1.0);
+            let part = if all > 0 { (got as f32 / all as f32).clamp(0.0, 1.0) } else { 0.0 };
+            if part > 0.0 {
+                self.p.round(R::new(b.x, b.y, (b.w * part).max(4.0), 4.0), 2.0, t.acc, 1.0);
             }
-            self.two(&format!("Interust {} is out", i.version), &say, text, t.text);
-            let bw = (w - 48.0) / 2.0;
-            let (n, y) = (R::new(r.x + 16.0, r.y + 78.0, bw, 42.0), R::new(r.x + 32.0 + bw, r.y + 78.0, bw, 42.0));
-            self.p.frame(n.inset(0.5), 21.0, 1.0, t.line);
-            self.p.text("Later", n, 15.0, false, Side::Center, t.text);
-            self.hit(n, Act::NewsLater);
-            self.p.round(y, 21.0, t.acc, 1.0);
-            self.p.text("Update", y, 15.0, true, Side::Center, if t.light { WHITE } else { t.bg });
-            self.hit(y, Act::NewsGo);
+            let x = R::new(r.x + w - 50.0, r.y + 6.0, 44.0, 44.0);
+            self.icon(CROSS, x.middle(20.0), t.muted);
+            self.hit(x, Act::NewsStop);
+            self.p.free();
+            self.p.free();
+            return;
         }
+        let l = news::lines(&i.notes);
+        let mut say = l.first().map_or("Tap to read what is new", |x| x.trim_start_matches("New: ")).to_string();
+        if let Some(c) = say.get(..1).map(str::to_uppercase) {
+            say.replace_range(..1, &c);
+        }
+        if here {
+            say = format!("Tap Install, then tap Interust {}.apk", i.version);
+        }
+        self.two(&format!("Interust {} is {}", i.version, if here { "downloaded" } else { "out" }), &say, text, t.text);
+        let bw = (w - 48.0) / 2.0;
+        let (n, y) = (R::new(r.x + 16.0, r.y + 78.0, bw, 42.0), R::new(r.x + 32.0 + bw, r.y + 78.0, bw, 42.0));
+        self.p.frame(n.inset(0.5), 21.0, 1.0, t.line);
+        self.p.text("Later", n, 15.0, false, Side::Center, t.text);
+        self.hit(n, Act::NewsLater);
+        self.p.round(y, 21.0, t.acc, 1.0);
+        self.p.text(if here { "Install" } else { "Update" }, y, 15.0, true, Side::Center, t.ink);
+        self.hit(y, Act::NewsGo);
         self.p.free();
         self.p.free();
     }
@@ -426,13 +603,14 @@ impl View<'_> {
         let y = r.y + r.h - 58.0;
         let bw = (r.w - 48.0) / 2.0;
         let (n, b) = (R::new(r.x + 16.0, y, bw, 42.0), R::new(r.x + 32.0 + bw, y, bw, 42.0));
-        let go = out.is_some() && matches!(a.news.step, Step::Out | Step::Asks);
+        let here = a.news.step == Step::Here;
+        let go = out.is_some() && (here || a.news.step == Step::Out);
         self.p.frame(n.inset(0.5), 21.0, 1.0, t.line);
         self.p.text(if go { "Later" } else { "Close" }, n, 15.0, false, Side::Center, t.text);
         self.hit(n, if go { Act::NewsLater } else { Act::Close });
         if go {
             self.p.round(b, 21.0, t.acc, 1.0);
-            self.p.text("Update", b, 15.0, true, Side::Center, if t.light { WHITE } else { t.bg });
+            self.p.text(if here { "Install" } else { "Update" }, b, 15.0, true, Side::Center, t.ink);
             self.hit(b, Act::NewsGo);
         }
         self.p.free();
@@ -450,12 +628,17 @@ impl View<'_> {
     fn typing(&mut self) {
         let (a, t) = (self.a, self.t);
         let (w, h) = (a.w, a.h);
-        a.most.set((a.rows.len() as f32 * ROW + 16.0 - (h - BAR)).max(0.0));
-        self.p.clip(R::new(0.0, BAR, w, h - BAR));
+        // where one types, and where the list begins
+        let (y0, top) = if a.types_low() { (h - BAR, 0.0) } else { (0.0, BAR) };
+        let all = a.rows.len() as f32 * ROW + 16.0;
+        a.most.set((all - (h - BAR)).max(0.0));
+        // (few of them lie right above the bar, near the thumb)
+        let gap = if a.types_low() { (h - BAR - all).max(0.0) } else { 0.0 };
+        self.p.clip(R::new(0.0, top, w, h - BAR));
         for (i, r) in a.rows.iter().enumerate() {
             let s = |k: &str| r[k].as_str().unwrap_or("");
-            let b = R::new(0.0, BAR + 8.0 + i as f32 * ROW - a.scroll, w, ROW);
-            if b.y > h || b.y + ROW < BAR {
+            let b = R::new(0.0, top + gap + 8.0 + i as f32 * ROW - a.scroll, w, ROW);
+            if b.y > top + h - BAR || b.y + ROW < top {
                 continue;
             }
             let go = host(s("go"));
@@ -475,46 +658,66 @@ impl View<'_> {
             self.hit(b, Act::Row(i));
         }
         self.p.free();
-        self.head("");
-        self.p.round(R::new(52.0, 8.0, w - 100.0, 40.0), 20.0, if t.light { t.panel2 } else { t.bg }, 1.0);
+        let bar = R::new(0.0, y0, w, BAR);
+        self.p.fill(bar, t.panel);
+        self.hit(bar, Act::Nothing);
+        self.button(R::new(2.0, y0 + 4.0, 48.0, 48.0), BACK, Act::Close);
+        self.p.round(R::new(52.0, y0 + 8.0, w - 100.0, 40.0), 20.0, if t.light { t.panel2 } else { t.bg }, 1.0);
         if !a.typed.is_empty() {
-            self.button(R::new(w - 48.0, 4.0, 48.0, 48.0), CROSS, Act::Empty);
+            self.button(R::new(w - 48.0, y0 + 4.0, 48.0, 48.0), CROSS, Act::Empty);
         }
     }
     fn tabs(&mut self) {
         let (a, t) = (self.a, self.t);
         let (w, h) = (a.w, a.h);
         self.p.clip(R::new(0.0, BAR, w, h - BAR));
-        for (i, tab) in a.tabs.iter().enumerate() {
-            let Some(r) = card(a, i).filter(|r| r.y < h && r.y + r.h > BAR) else { continue };
+        let (l, last) = spots(a);
+        let aim = a.aim();
+        // what belongs together has a line of its colour at its side
+        let mut at = None;
+        for (s, r) in l.iter().chain([&(Spot::Group(usize::MAX), R::new(0.0, last + 12.0, 0.0, 0.0))]) {
+            if let Spot::Group(g) = *s {
+                if let Some((c, y)) = at.take() {
+                    self.p.round(R::new(4.0, y, 3.0, r.y - 12.0 - y), 1.5, c, 1.0);
+                }
+                at = a.groups.get(g).map(|g| (g.paint(t.light), r.y));
+            }
+        }
+        for (s, r) in l {
+            if r.y >= h || r.y + r.h <= BAR {
+                continue;
+            }
+            let i = match s {
+                Spot::Tab(i) => i,
+                Spot::Group(g) => {
+                    self.group(g, r);
+                    if aim == Aim::Group(a.groups[g].id) {
+                        self.p.frame(R::new(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0), 17.0, 3.0, a.groups[g].paint(t.light));
+                    }
+                    continue;
+                }
+            };
+            let tab = &a.tabs[i];
             let push = a.pushed(tab.id);
             if push != 0.0 {
-                self.p.pale((1.0 - push.abs() / 260.0).max(0.15));
+                self.p.pale((1.0 - push.abs() / 260.0).max(0.15), r);
                 self.p.shift(push, 0.0);
             }
-            self.p.round(r, 16.0, if t.light { t.panel } else { t.panel2 }, 1.0);
-            let hs = host(&tab.url);
-            let name = if tab.home || tab.url.is_empty() { "Home page" } else if tab.title.is_empty() { &hs } else { &tab.title };
-            let c = R::new(r.x + 9.0, r.y + 8.0, 24.0, 24.0);
-            if tab.home {
-                self.icon(HOUSE, c.middle(18.0), t.muted);
-            } else {
-                self.logo(&hs, &hs, c, t.bg);
+            match a.drag.filter(|d| d.id == tab.id) {
+                // it hangs on the finger; here is where it was
+                Some(d) if d.moves => self.p.frame(r.inset(1.0), 15.0, 1.5, t.line),
+                Some(_) => {
+                    self.tab(i, r.inset(5.0), true);
+                    self.p.frame(r.inset(1.0), 18.0, 2.5, t.acc);
+                }
+                None => self.tab(i, r, true),
             }
-            self.left(name, R::new(r.x + 40.0, r.y, r.w - 40.0 - 40.0, 40.0), 13.0, t.text);
-            let b = R::new(r.x + 5.0, r.y + 38.0, r.w - 10.0, r.h - 43.0);
-            self.p.round(b, 12.0, t.bg, 1.0);
-            if tab.home {
-                self.p.pair(("Inte", t.text), ("rust", t.acc), b, 20.0);
-            } else {
-                self.p.text(&letter(&hs), b, 40.0, true, Side::Center, color(&hs, &t));
-                self.p.image(&format!("tab:{}", tab.id), b, 12.0, 1.0);
-            }
-            if i == a.active {
-                self.p.frame(r.inset(1.0), 15.0, 2.0, t.acc);
+            match aim {
+                Aim::With(to) if to == tab.id => self.p.frame(R::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0), 20.0, 3.0, t.acc),
+                Aim::Beside(to, behind) if to == tab.id => self.p.round(R::new(if behind { r.x + r.w + 4.0 } else { r.x - 8.0 }, r.y + 6.0, 4.0, r.h - 12.0), 2.0, t.acc, 1.0),
+                _ => {}
             }
             let x = R::new(r.x + r.w - 40.0, r.y, 40.0, 40.0);
-            self.icon(CROSS, x.middle(20.0), t.muted);
             if push != 0.0 {
                 self.p.free();
                 self.p.free();
@@ -522,9 +725,14 @@ impl View<'_> {
             self.hit(r, Act::Tab(tab.id));
             self.hit(x, Act::Shut(tab.id));
         }
-        let last = card(a, a.tabs.len() - 1).map_or(0.0, |r| r.y + r.h + a.scroll);
-        a.most.set((last + 78.0 - h).max(0.0));
-        let y = last + 14.0 - a.scroll;
+        let hint = a.tabs.len() > 1;
+        // (while a tab is carried there has to be room above the strip)
+        let more = if a.drag.is_some() { STRIP } else { 0.0 };
+        a.most.set((last + a.scroll + if hint { 112.0 } else { 78.0 } + more - h).max(0.0));
+        let y = last + 14.0;
+        if hint {
+            self.p.text("Hold a tab, then drag it onto a group or another tab", R::new(12.0, y + 56.0, w - 24.0, 24.0), 13.0, false, Side::Center, t.muted);
+        }
         let (bw, l) = ((w - 36.0) / 2.0, [("Close all", BIN, Act::ShutAll), ("Reopen closed", UNDO, Act::Reopen)]);
         for (i, (name, icon, act)) in l.into_iter().enumerate() {
             let r = R::new(12.0 + i as f32 * (bw + 12.0), y, bw, 46.0);
@@ -540,6 +748,83 @@ impl View<'_> {
             self.button(R::new(w - 104.0, 4.0, 48.0, 48.0), GLASSES, Act::Private);
         }
         self.button(R::new(w - 52.0, 4.0, 48.0, 48.0), PLUS, Act::New);
+        // the same as holding the tab that is in front, for those who do not find that
+        self.button(R::new(w - if a.private { 104.0 } else { 156.0 }, 4.0, 48.0, 48.0), GROUP, Act::TabInto(a.tab().id));
+        if let Some((d, i)) = a.drag.filter(|d| d.moves).and_then(|d| Some((d, a.tabs.iter().position(|t| t.id == d.id)?))) {
+            // what will happen
+            let own = a.tabs[i].group;
+            let name = |id: u64| a.group(id).map_or("", |g| &g.name);
+            let title = |id: u64| a.tabs.iter().find(|t| t.id == id).map(title).unwrap_or_default();
+            let say = match aim {
+                Aim::Out => "Let go to take it out of the group".to_string(),
+                Aim::Group(g) => format!("Into the group {}", name(g)),
+                Aim::With(t) => format!("New group with {}", title(t)),
+                Aim::Beside(t, _) => match a.tabs.iter().find(|x| x.id == t).map_or(0, |t| t.group) {
+                    g if g == own => "Move it here".into(),
+                    0 => "Out of the group, to this place".into(),
+                    g => format!("Into the group {}", name(g)),
+                },
+                Aim::Nothing if own > 0 => "Drop it here to take it out of the group".into(),
+                Aim::Nothing => "Drop it on a group or on another tab".into(),
+            };
+            let b = R::new(12.0, h - STRIP + 6.0, w - 24.0, STRIP - 18.0);
+            let on = aim != Aim::Nothing;
+            self.p.fill(R::new(0.0, h - STRIP, w, STRIP), t.bg);
+            self.p.round(b, 16.0, if on { t.acc } else if t.light { t.panel } else { t.panel2 }, 1.0);
+            self.p.frame(b.inset(0.5), 16.0, 1.0, if on { t.acc } else { t.line });
+            self.p.text(&say, R::new(b.x + 14.0, b.y, b.w - 28.0, b.h), 14.0, on, Side::Center, if on { t.ink } else { t.text });
+            // small, and a bit above the finger, so that one sees where it goes
+            let c = R::new((d.x - 56.0).clamp(4.0, w - 116.0), (d.y - 128.0).clamp(4.0, (h - STRIP - 134.0).max(4.0)), 112.0, 132.0);
+            self.p.round(R::new(c.x - 2.0, c.y - 2.0, c.w + 4.0, c.h + 4.0), 18.0, t.acc, 1.0);
+            self.tab(i, c, false);
+        }
+    }
+    /// A tab as a small picture of its page. `whole`: with the cross and the mark of the one in front.
+    fn tab(&mut self, i: usize, r: R, whole: bool) {
+        let (a, t) = (self.a, self.t);
+        let tab = &a.tabs[i];
+        self.p.round(r, 16.0, if t.light { t.panel } else { t.panel2 }, 1.0);
+        let hs = host(&tab.url);
+        let c = R::new(r.x + 9.0, r.y + 8.0, 24.0, 24.0);
+        if tab.home {
+            self.icon(HOUSE, c.middle(18.0), t.muted);
+        } else {
+            self.logo(&hs, &hs, c, t.bg);
+        }
+        self.left(&title(tab), R::new(r.x + 40.0, r.y, r.w - 40.0 - if whole { 40.0 } else { 8.0 }, 40.0), 13.0, t.text);
+        let b = R::new(r.x + 5.0, r.y + 38.0, r.w - 10.0, r.h - 43.0);
+        self.p.round(b, 12.0, t.bg, 1.0);
+        if tab.home {
+            self.p.pair(("Inte", t.text), ("rust", t.acc), b, 20.0);
+        } else {
+            self.p.text(&letter(&hs), b, 40.0, true, Side::Center, color(&hs, &t));
+            self.p.image(&format!("tab:{}", tab.id), b, 12.0, 1.0);
+        }
+        if whole {
+            if i == a.active {
+                self.p.frame(r.inset(1.0), 15.0, 2.0, t.acc);
+            }
+            self.icon(CROSS, R::new(r.x + r.w - 40.0, r.y, 40.0, 40.0).middle(20.0), t.muted);
+        }
+    }
+    /// The line above the tabs of a group.
+    fn group(&mut self, g: usize, r: R) {
+        let (a, t) = (self.a, self.t);
+        let g = &a.groups[g];
+        let c = g.paint(t.light);
+        self.p.round(r, 14.0, if t.light { t.panel } else { t.panel2 }, 1.0);
+        if g.folded && a.tab().group == g.id {
+            self.p.frame(r.inset(1.0), 13.0, 2.0, t.acc);
+        }
+        self.p.round(R::new(r.x + 16.0, r.y + 16.0, 14.0, 14.0), 7.0, c, 1.0);
+        let n = a.tabs.iter().filter(|t| t.group == g.id).count();
+        self.left(&g.name, R::new(r.x + 42.0, r.y, r.w - 42.0 - 168.0, r.h), 15.0, t.text);
+        self.p.text(&if n == 1 { "1 tab".into() } else { format!("{n} tabs") }, R::new(r.x + r.w - 164.0, r.y, 66.0, r.h), 13.0, false, Side::Center, t.muted);
+        self.icon(if g.folded { DOWN } else { UP }, R::new(r.x + r.w - 88.0, r.y + 13.0, 20.0, 20.0), t.muted);
+        self.hit(r, Act::GroupFold(g.id));
+        let d = R::new(r.x + r.w - 48.0, r.y - 1.0, 48.0, 48.0);
+        self.icon(DOTS, d.middle(22.0), t.muted);
+        self.hit(d, Act::GroupMenu(g.id));
     }
     fn list(&mut self) {
         let (a, t) = (self.a, self.t);
@@ -566,6 +851,9 @@ impl View<'_> {
             Over::Keys => "Passwords",
             _ => "Settings",
         });
+        if a.over == Over::Downs {
+            self.button(R::new(w - 52.0, 4.0, 48.0, 48.0), PLUS, Act::LinkSave);
+        }
         if a.over == Over::History && !a.history.is_empty() {
             self.button(R::new(w - 52.0, 4.0, 48.0, 48.0), BIN, Act::Set(Set::ClearHistory));
         }
@@ -615,6 +903,7 @@ impl View<'_> {
                 self.icon(CROSS, end.middle(20.0), t.muted);
                 self.hit(end, Act::KeyAsk(s.clone()));
             }
+            Line::Layout => self.layouts(r),
             Line::Set(s) => self.setting(*s, r),
         }
     }
@@ -628,6 +917,7 @@ impl View<'_> {
         let (say, icon, act) = match d.how {
             How::Runs => (if d.speed > 0 { format!("{of}  ·  {}/s", size(d.speed)) } else { format!("{of}  ·  Starting") }, PAUSE, Act::DownStop(d.id)),
             How::Waits => (format!("{of}  ·  Paused"), PLAY, Act::DownGo(d.id)),
+            How::Later => (format!("{}  ·  At {}", if d.got > 0 { of } else if d.size > 0 { size(d.size) } else { "Later".into() }, crate::night::clock(self.a.set.night.0)), PLAY, Act::DownGo(d.id)),
             How::Failed => (if d.why.is_empty() { "Stopped".into() } else { d.why.clone() }, RELOAD, Act::DownGo(d.id)),
             How::Done => (format!("{}  ·  {}", size(d.got), host(&d.page)), DOTS, Act::DownMenu(d.id)),
         };
@@ -651,27 +941,83 @@ impl View<'_> {
             self.hit(e, Act::DownCancel(d.id));
             e.x -= 48.0;
         }
-        self.icon(icon, e.middle(24.0), t.text);
-        self.hit(e, act);
+        // (what a page hands over itself cannot be paused)
+        if web(&d.url) || !bar {
+            self.icon(icon, e.middle(24.0), t.text);
+            self.hit(e, act);
+        }
+    }
+    /// Four small phones that show where the bars are.
+    fn layouts(&mut self, r: R) {
+        let (t, now) = (self.t, self.a.set.layout.min(3) as usize);
+        let own = R::new(12.0, r.y, (r.w - 24.0).min(560.0), r.h - 8.0);
+        self.p.round(own, 16.0, if t.light { t.panel } else { t.panel2 }, 1.0);
+        let w = own.w / 4.0;
+        for (i, name) in LAYOUTS.iter().enumerate() {
+            let c = R::new(own.x + w * i as f32, own.y, w, own.h);
+            let on = i == now;
+            let ink = if on { t.acc } else { t.muted };
+            let p = R::new(c.x + (w - 36.0) / 2.0, c.y + 14.0, 36.0, 66.0);
+            self.p.frame(p, 7.0, 1.8, ink);
+            let (x, pw, end) = (p.x + 5.0, p.w - 10.0, p.y + p.h - 5.0);
+            let mut bar = |x: f32, y: f32, w: f32, h: f32| self.p.round(R::new(x, y, w, h), h.min(w) / 2.0, ink, 1.0);
+            match i {
+                0 => bar(x, p.y + 5.0, pw, 6.0),
+                1 => {
+                    bar(x, end - 5.0, 4.0, 4.0);
+                    bar(x + 6.5, end - 5.0, pw - 13.0, 4.0);
+                    bar(x + pw - 4.0, end - 5.0, 4.0, 4.0);
+                }
+                2 => {
+                    bar(x, end - 13.0, pw, 6.0);
+                    bar(x, end - 4.0, pw, 3.5);
+                }
+                _ => {
+                    bar(x, p.y + 5.0, pw, 6.0);
+                    bar(x, end - 4.0, pw, 3.5);
+                }
+            }
+            self.p.text(name, R::new(c.x, c.y + 86.0, w, 22.0), 14.0, on, Side::Center, t.text);
+            let o = R::new(c.x + (w - 20.0) / 2.0, c.y + 114.0, 20.0, 20.0);
+            if on {
+                self.p.round(o, 10.0, t.acc, 1.0);
+                self.p.icon(TICK, o.middle(14.0), t.ink, 2.4);
+            } else {
+                self.p.frame(o, 10.0, 1.5, t.muted);
+            }
+            self.hit(c, Act::Choose(Set::Layout, i));
+        }
     }
     fn setting(&mut self, s: Set, r: R) {
         let (a, t) = (self.a, self.t);
         let x = &a.set;
         let own;
         let (name, say, on) = match s {
-            Set::Engine | Set::Theme | Set::Accent | Set::Zoom | Set::Limit | Set::Tongue | Set::TongueHow => {
+            Set::Engine | Set::Theme | Set::Accent | Set::Zoom | Set::Limit | Set::Layout | Set::Tongue | Set::TongueHow | Set::Cookies | Set::Scripts | Set::Folder | Set::NightFrom | Set::NightTo | Set::Ready => {
                 let (l, i) = a.choices(s);
-                own = l.get(i).cloned().unwrap_or_default();
+                own = l.get(i).cloned().unwrap_or("Your own".into());
                 let name = match s {
                     Set::Engine => "Search engine",
                     Set::Theme => "Light or dark",
                     Set::Accent => "Colour",
                     Set::Zoom => "Size of the text",
+                    Set::Layout => "Layout",
+                    Set::Cookies => "Cookies",
+                    Set::Scripts => "Scripts",
+                    Set::Folder => "Download folder",
+                    Set::NightFrom => "Download later begins at",
+                    Set::NightTo => "Download later ends at",
+                    Set::Ready => "Ready-made colours",
                     Set::Tongue => "Translate into",
                     Set::TongueHow => "Pages in another language",
                     _ => "Speed limit",
                 };
                 (name, own.as_str(), None)
+            }
+            Set::OwnGround | Set::OwnText | Set::OwnMain => {
+                let i = App::tint_of(s).unwrap_or(0);
+                own = code(x.own[i]);
+                (tint::NAMES[i], own.as_str(), None)
             }
             Set::Suggest => ("Suggestions while you type", "From your own history and bookmarks", Some(x.suggest)),
             Set::Default => ("Default browser", "Links in other apps open in Interust", None),
@@ -681,6 +1027,10 @@ impl View<'_> {
             Set::Ads => ("Block ads", "More than 100,000 known ad servers", Some(x.ads)),
             Set::Trackers => ("Block trackers", "Servers that watch what you do on websites", Some(x.trackers)),
             Set::Popups => ("Block popups", "And pages that take you to an ad", Some(x.popups)),
+            Set::Print => ("Block fingerprinting", "Makes it hard to tell your phone from others", Some(x.print)),
+            Set::Clean => ("Forget cookies when closed", "Signs you out when you swipe Interust away", Some(x.forget)),
+            Set::Safe => ("Warn about dangerous websites", "Google Safe Browsing, the same as in Chrome", Some(x.safe)),
+            Set::Parts => ("Faster downloads", "Loads large files in up to 4 parts at once", Some(x.parts)),
             Set::Keys => ("Save and fill in passwords", "Locked by your phone, never from incognito", Some(x.keys)),
             Set::KeysOpen => ("Passwords", "See, search and bring in passwords", None),
             Set::KeysImport => ("Bring in passwords", "From a .csv file of Chrome or Interust on the PC", None),
@@ -693,7 +1043,7 @@ impl View<'_> {
             Set::ClearAll => ("Delete all browsing data", "You will be signed out everywhere", None),
             Set::Desktop => ("Desktop websites", "Always ask for the version for computers", Some(x.desktop)),
             Set::TongueKey => ("Microsoft Translator key", if x.tongue_key { "Saved. Pages are translated in place" } else { "Optional. Without it Google translates" }, None),
-            Set::Updates => ("Tell me about new versions", "Looks at GitHub a few times a day", Some(x.updates)),
+            Set::Updates => ("Tell me about new versions", "Looks at GitHub when you open Interust", Some(x.updates)),
             Set::NewsLook => {
                 own = a.news_say();
                 ("Look for a new version", own.as_str(), None)
@@ -708,6 +1058,11 @@ impl View<'_> {
         self.two(name, say, R::new(20.0, r.y, r.w - 20.0 - end, r.h), if red { RED } else { t.text });
         if let Some(on) = on {
             self.toggle(r.w - 20.0, r.y + r.h / 2.0, on);
+        }
+        if let Some(i) = App::tint_of(s) {
+            let c = R::new(r.w - 50.0, r.y + (r.h - 30.0) / 2.0, 30.0, 30.0);
+            self.p.round(c, 15.0, x.own[i], 1.0);
+            self.p.frame(c.inset(0.5), 15.0, 1.0, t.line);
         }
         self.hit(r, Act::Set(s));
     }
@@ -771,7 +1126,14 @@ impl View<'_> {
                 if done {
                     v.push(l("Open", PICTURE, Act::DownOpen(*id)));
                 }
-                v.extend([l("Copy the address", COPY, Act::Copy), l("Download again", RELOAD, Act::OpenTab(d.url.clone())), if done { l("Remove from this list", CROSS, Act::DownDrop(*id, false)) } else { l("Cancel the download", CROSS, Act::DownCancel(*id)) }]);
+                let server = web(&d.url);
+                if server {
+                    v.extend([l("Copy the address", COPY, Act::Copy), l("Download again", RELOAD, Act::OpenTab(d.url.clone()))]);
+                    if !done && !a.private && d.how != How::Later {
+                        v.push((format!("Download later, from {}", crate::night::clock(a.set.night.0)), MOON, Act::DownLater(*id)));
+                    }
+                }
+                v.extend([if done { l("Remove from this list", CROSS, Act::DownDrop(*id, false)) } else { l("Cancel the download", CROSS, Act::DownCancel(*id)) }]);
                 if done {
                     v.push(l("Delete the file", BIN, Act::DownDrop(*id, true)));
                 }
@@ -780,6 +1142,9 @@ impl View<'_> {
             Sheet::Save(d) => {
                 let say = format!("{}from {}", if d.size > 0 { format!("{}  ·  ", size(d.size)) } else { String::new() }, host(if web(&d.page) { &d.page } else { &d.url }));
                 let mut v = vec![l("Download", LOAD, Act::Save), l("Cancel", CROSS, Act::Close)];
+                if !a.private && d.tab == 0 {
+                    v.insert(1, (format!("Download later, from {}", crate::night::clock(a.set.night.0)), MOON, Act::SaveLater));
+                }
                 if a.set.limit > 0 {
                     v[0].0 = format!("Download, at most {}", speed(a.set.limit));
                 }
@@ -840,6 +1205,36 @@ impl View<'_> {
             }
             Sheet::Imported(n) => self.choose(&if *n == 1 { "1 password is here now".into() } else { format!("{n} passwords are here now") }, "Delete the file: anybody who has it can read them", vec![l("Delete the file", BIN, Act::KeyTrash), l("Not now", CROSS, Act::Close)], e),
             Sheet::News => self.read_news(e),
+            Sheet::Memory => self.memory(e),
+            Sheet::Tint3(i) => self.tint(*i, e),
+            Sheet::Tab(id) => {
+                let Some(tab) = a.tabs.iter().find(|t| t.id == *id) else { return };
+                let mut v = vec![l(if tab.group == 0 { "Put into a group" } else { "Put into another group" }, GROUP, Act::TabInto(*id))];
+                if tab.group > 0 {
+                    v.push(l("Take out of the group", UNDO, Act::GroupPut(*id, 0)));
+                }
+                if web(&tab.url) {
+                    v.extend([l("Copy the address", COPY, Act::Copy), l("Share", SHARE, Act::Share)]);
+                }
+                v.push(l("Close the tab", CROSS, Act::Shut(*id)));
+                self.choose(&title(tab), if tab.home { "" } else { guess::bare(&tab.url) }, v, e);
+            }
+            Sheet::Into(id) => {
+                let own = a.tabs.iter().find(|t| t.id == *id).map_or(0, |t| t.group);
+                let mut v: Vec<_> = a.groups.iter().filter(|g| g.id != own).map(|g| (g.name.clone(), "", Act::GroupPut(*id, g.id))).collect();
+                v.push(l("New group", PLUS, Act::GroupNew(*id)));
+                self.choose("Into which group?", "", v, e);
+            }
+            Sheet::Group(id) => {
+                let Some(g) = a.group(*id) else { return };
+                let v = vec![l("New tab in this group", PLUS, Act::GroupTab(*id)), l("Change the name", PEN, Act::GroupName(*id)), l("Change the colour", DROP, Act::GroupTint(*id)), l("Take the group apart", UNDO, Act::GroupApart(*id)), l("Close all its tabs", CROSS, Act::GroupClose(*id))];
+                self.choose(&g.name, "", v, e);
+            }
+            Sheet::Tint(id) => {
+                let Some(g) = a.group(*id) else { return };
+                let v = COLORS.iter().enumerate().map(|(i, c)| (c.0.to_string(), if i == g.color { TICK } else { "" }, Act::GroupPaint(*id, i))).collect();
+                self.choose("Colour of the group", "", v, e);
+            }
             Sheet::Pick(s) => {
                 let (names, now) = a.choices(*s);
                 let v = names.into_iter().enumerate().map(|(i, n)| (n, if i == now { TICK } else { "" }, Act::Choose(*s, i))).collect();
@@ -850,11 +1245,93 @@ impl View<'_> {
                     Set::Zoom => "Size of the text on websites",
                     Set::Tongue => "Translate into",
                     Set::TongueHow => "Pages in another language",
+                    Set::Cookies => "Cookies",
+                    Set::Scripts => "Scripts on websites",
+                    Set::Folder => "Where downloads go",
+                    Set::NightFrom => "Download later begins at",
+                    Set::NightTo => "Download later ends at",
+                    Set::Ready => "Ready-made colours",
                     _ => "Speed limit for all downloads",
                 };
-                self.choose(title, "", v, e);
+                let more = match s {
+                    Set::Cookies => "Without any you cannot sign in anywhere",
+                    Set::Scripts => "Without any most websites do not work",
+                    Set::NightFrom | Set::NightTo => "Works best while the phone is charging",
+                    _ => "",
+                };
+                self.choose(title, more, v, e);
             }
         }
+    }
+    /// One of the own colours: three slides, and how it looks.
+    fn tint(&mut self, which: usize, e: f32) {
+        let (a, t) = (self.a, self.t);
+        let r = self.ground(62.0 + 3.0 * 62.0 + 66.0, e);
+        self.p.text(tint::NAMES[which], R::new(r.x + 22.0, r.y + 12.0, r.w - 140.0, 34.0), 17.0, true, Side::Left, t.text);
+        // the code of it; it can be typed, too
+        let c = R::new(r.x + r.w - 126.0, r.y + 10.0, 110.0, 38.0);
+        self.p.frame(c.inset(0.5), 19.0, 1.0, t.line);
+        self.p.round(R::new(c.x + 9.0, c.y + 10.0, 18.0, 18.0), 9.0, a.set.own[which], 1.0);
+        self.p.text(&code(a.set.own[which]), R::new(c.x + 28.0, c.y, c.w - 32.0, c.h), 13.0, false, Side::Center, t.text);
+        self.hit(c, Act::TintCode(which));
+        for (i, name) in ["Colour", "Strength", "Brightness"].into_iter().enumerate() {
+            let y = r.y + 60.0 + i as f32 * 62.0;
+            self.p.text(name, R::new(r.x + 22.0, y, r.w - 44.0, 20.0), 13.0, false, Side::Left, t.muted);
+            let s = R::new(r.x + 24.0, y + 26.0, r.w - 48.0, 16.0);
+            const N: usize = 40;
+            let mut last = a.tint;
+            last[i] = if i == 0 { 359.9 } else { 1.0 };
+            if i == 0 {
+                (last[1], last[2]) = (1.0, 1.0);
+            }
+            self.p.frame(R::new(s.x - 1.5, s.y - 1.5, s.w + 3.0, s.h + 3.0), 9.5, 1.0, t.line);
+            for k in 0..N {
+                let mut v = a.tint;
+                let at = k as f32 / (N - 1) as f32;
+                (v[i], v[1], v[2]) = if i == 0 { (at * 359.9, 1.0, 1.0) } else { (at, if i == 1 { at } else { v[1] }, if i == 2 { at } else { v[2] }) };
+                let w = s.w / N as f32;
+                match k {
+                    // round at both ends; what comes later lies over the inner half of them
+                    0 => self.p.round(R::new(s.x, s.y, 4.0 * w, s.h), 8.0, rgb(v), 1.0),
+                    1 => self.p.round(R::new(s.x + s.w - 4.0 * w, s.y, 4.0 * w, s.h), 8.0, rgb(last), 1.0),
+                    _ if k + 2 < N => self.p.fill(R::new(s.x + k as f32 * w, s.y, w + 0.6, s.h), rgb(v)),
+                    _ => {}
+                }
+            }
+            let at = if i == 0 { a.tint[0] / 359.9 } else { a.tint[i] };
+            let k = R::new(s.x + at * s.w - 13.0, s.y - 5.0, 26.0, 26.0);
+            self.p.round(k, 13.0, WHITE, 1.0);
+            self.p.frame(k.inset(0.5), 13.0, 1.0, (0x80, 0x82, 0x86));
+            self.p.round(k.inset(4.0), 9.0, if i == 0 { rgb([a.tint[0], 1.0, 1.0]) } else { rgb(a.tint) }, 1.0);
+            self.hit(R::new(s.x - 12.0, y + 12.0, s.w + 24.0, 46.0), Act::Slide(i));
+        }
+        let b = R::new(r.x + 16.0, r.y + r.h - 56.0, r.w - 32.0, 42.0);
+        self.p.round(b, 21.0, t.acc, 1.0);
+        self.p.text("Done", b, 15.0, true, Side::Center, t.ink);
+        self.hit(b, Act::Close);
+        self.p.free();
+    }
+    /// What the memory is used for, as Android counts it.
+    fn memory(&mut self, e: f32) {
+        let (a, t) = (self.a, self.t);
+        let r = self.ground(78.0 + a.mem_of.len() as f32 * 34.0 + 86.0, e);
+        self.p.text("Memory", R::new(r.x + 22.0, r.y + 12.0, r.w - 44.0, 34.0), 17.0, true, Side::Left, t.text);
+        self.left(&format!("Interust uses {} MB, without the websites", a.mem.0), R::new(r.x + 22.0, r.y + 43.0, r.w - 44.0, 22.0), 13.0, t.muted);
+        for (i, (name, mb)) in a.mem_of.iter().enumerate() {
+            let y = r.y + 76.0 + i as f32 * 34.0;
+            self.left(name, R::new(r.x + 22.0, y, r.w - 120.0, 34.0), 15.0, t.text);
+            self.p.text(&format!("{mb} MB"), R::new(r.x + r.w - 94.0, y, 80.0, 34.0), 15.0, false, Side::Center, t.text);
+        }
+        let y = r.y + r.h - 58.0;
+        let bw = (r.w - 48.0) / 2.0;
+        let (n, b) = (R::new(r.x + 16.0, y, bw, 42.0), R::new(r.x + 32.0 + bw, y, bw, 42.0));
+        self.p.frame(n.inset(0.5), 21.0, 1.0, t.line);
+        self.p.text("Close", n, 15.0, false, Side::Center, t.text);
+        self.hit(n, Act::Close);
+        self.p.round(b, 21.0, t.acc, 1.0);
+        self.p.text("Free memory", b, 15.0, true, Side::Center, t.ink);
+        self.hit(b, Act::Lean);
+        self.p.free();
     }
     /// The ground of a sheet of this height; the place on it.
     fn ground(&mut self, h: f32, e: f32) -> R {
@@ -887,13 +1364,18 @@ impl View<'_> {
         let w = r.w / cols as f32;
         for (i, (name, icon, act)) in l.into_iter().enumerate() {
             let b = R::new(r.x + (i % cols) as f32 * w, r.y + head + (i / cols) as f32 * step, w, step);
-            let mut dot = if icon == TICK { t.acc } else { t.muted };
-            if let Act::Choose(Set::Accent, i) = act {
-                dot = if t.light { ACCENTS[i].2 } else { ACCENTS[i].1 };
-                self.p.round(R::new(b.x + 24.0, b.y + (step - 18.0) / 2.0, 18.0, 18.0), 9.0, dot, 1.0);
-            }
-            if !icon.is_empty() && !(icon == TICK && matches!(act, Act::Choose(Set::Accent, _))) {
-                self.icon(icon, R::new(b.x + 22.0, b.y + (step - 22.0) / 2.0, 22.0, 22.0), dot);
+            let pick = |c: (&str, Rgb, Rgb)| Some(if t.light { c.2 } else { c.1 });
+            let dot = match act {
+                Act::Choose(Set::Accent, i) => pick(ACCENTS[i]),
+                Act::GroupPaint(_, i) => pick(COLORS[i]),
+                Act::Choose(Set::Ready, i) => Some(PRESETS[i].3),
+                Act::GroupPut(_, g) => self.a.group(g).map(|g| g.paint(t.light)),
+                _ => None,
+            };
+            if let Some(c) = dot {
+                self.p.round(R::new(b.x + 24.0, b.y + (step - 18.0) / 2.0, 18.0, 18.0), 9.0, c, 1.0);
+            } else if !icon.is_empty() {
+                self.icon(icon, R::new(b.x + 22.0, b.y + (step - 22.0) / 2.0, 22.0, 22.0), if icon == TICK { t.acc } else { t.muted });
             }
             let (x, size) = if cols > 1 { (50.0, 15.0) } else { (60.0, 16.0) };
             self.p.text(&name, R::new(b.x + x, b.y, w - x - 8.0, step), size, icon == TICK, Side::Left, t.text);
@@ -912,6 +1394,10 @@ impl View<'_> {
         l.extend([("Bookmarks", BOOK, Act::Go(Over::Marks)), ("History", CLOCK, Act::Go(Over::History)), ("Downloads", LOAD, Act::Go(Over::Downs))]);
         if page {
             l.extend([("Find on page", FIND, Act::Find), ("Desktop site", SCREEN, Act::Desktop), ("Share", SHARE, Act::Share), (if a.tr_is() { "Original" } else { "Translate" }, TONGUE, Act::Translate)]);
+        }
+        if page && a.layout() == 1 {
+            // (the one bar has no room for it)
+            l.insert(1, ("Home page", HOUSE, Act::Home));
         }
         if a.private {
             l.retain(|x| x.0 != "History");
@@ -961,7 +1447,9 @@ impl View<'_> {
         let (own, free, _) = a.mem;
         if own > 0 {
             let say = format!("Interust uses {own} MB (without the websites)  ·  {:.1} GB free", free as f32 / 1024.0);
-            self.p.text(&say, R::new(r.x + 10.0, y, r.w - 20.0, 26.0), 12.0, false, Side::Center, t.muted);
+            let b = R::new(r.x + 10.0, y, r.w - 20.0, 26.0);
+            self.p.text(&say, b, 12.0, false, Side::Center, t.muted);
+            self.hit(R::new(r.x, y - 4.0, r.w, 44.0), Act::Memory);
         }
         self.p.free();
     }

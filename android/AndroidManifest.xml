@@ -6,8 +6,16 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- to open a downloaded app; Android still asks the user -->
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Never add REQUEST_INSTALL_PACKAGES: Google Play Protect then blocks Interust as a harmful app. -->
+
+    <!-- to find another browser, which downloads new versions of Interust -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
 
     <!-- http:// websites need usesCleartextTraffic -->
     <application
@@ -55,9 +63,6 @@
             android:process=":secret"
             android:taskAffinity=".secret"
             android:windowSoftInputMode="adjustResize" />
-
-        <!-- what Android says to an update of Interust -->
-        <receiver android:name=".Renew$Answer" android:exported="false" />
 
         <service android:name=".Keep" android:exported="false" android:foregroundServiceType="dataSync" />
         <service android:name=".Keep$Secret" android:exported="false" android:foregroundServiceType="dataSync" android:process=":secret" />

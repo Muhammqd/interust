@@ -28,6 +28,9 @@ final class Core {
         return Safe.open(shut);
     }
 
+    /** Gives freed memory back to Android. */
+    static native void purge();
+
     /** Is this address an ad or a tracker that the page may not load? Called from the threads of the pages. */
     static native boolean stops(byte[] url, byte[] page);
 }

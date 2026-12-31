@@ -16,6 +16,68 @@ pub struct Theme {
     pub text: Rgb,
     pub muted: Rgb,
     pub acc: Rgb,
+    /// what is written on `acc`
+    pub ink: Rgb,
+}
+fn mix(a: Rgb, b: Rgb, part: f32) -> Rgb {
+    let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * part).round() as u8;
+    (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
+}
+/// How bright it looks: 0 to 1.
+fn bright(c: Rgb) -> f32 {
+    let f = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * f(c.0) + 0.7152 * f(c.1) + 0.0722 * f(c.2)
+}
+/// How well one can be read on the other: 1 to 21.
+pub fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let (a, b) = (bright(a), bright(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+const BLACK: Rgb = (0x12, 0x13, 0x15);
+const WHITE: Rgb = (255, 255, 255);
+/// The one of the two that can be read on this ground.
+fn on(c: Rgb) -> Rgb {
+    if contrast(WHITE, c) >= contrast(BLACK, c) { WHITE } else { BLACK }
+}
+/// Ready-made ones, the same as in Interust for Windows: name, ground, text, main colour.
+pub const PRESETS: [(&str, Rgb, Rgb, Rgb); 7] = [
+    ("Chrome Grey", (0x20, 0x21, 0x24), (0xe8, 0xea, 0xed), (0x8a, 0xb4, 0xf8)),
+    ("Midnight", (0x0f, 0x12, 0x22), (0xe6, 0xe9, 0xff), (0x7c, 0x5c, 0xff)),
+    ("Ocean", (0x0e, 0x1a, 0x24), (0xe0, 0xf0, 0xff), (0x38, 0xbd, 0xf8)),
+    ("Forest", (0x14, 0x20, 0x1a), (0xe3, 0xf0, 0xe7), (0x5f, 0xd1, 0x8a)),
+    ("Sunset", (0x23, 0x1a, 0x1a), (0xf5, 0xe6, 0xe0), (0xff, 0x8a, 0x5b)),
+    ("Rose", (0x24, 0x15, 0x20), (0xf7, 0xe4, 0xee), (0xff, 0x6f, 0xa8)),
+    ("Light", (0xf6, 0xf7, 0xf9), (0x1f, 0x23, 0x28), (0x1a, 0x73, 0xe8)),
+];
+/// Hue (0 to 360), saturation and brightness (0 to 1), the way one chooses a colour.
+pub fn hsv(c: Rgb) -> [f32; 3] {
+    let (r, g, b) = (c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let d = max - min;
+    let h = if d == 0.0 { 0.0 } else if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+    [h * 60.0, if max == 0.0 { 0.0 } else { d / max }, max]
+}
+pub fn rgb(v: [f32; 3]) -> Rgb {
+    let f = |n: f32| {
+        let k = (n + v[0] / 60.0).rem_euclid(6.0);
+        ((v[2] - v[2] * v[1] * k.min(4.0 - k).clamp(0.0, 1.0)) * 255.0).round() as u8
+    };
+    (f(5.0), f(3.0), f(1.0))
+}
+pub fn code(c: Rgb) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2)
+}
+pub fn from_code(s: &str) -> Option<Rgb> {
+    let s = s.trim().trim_start_matches('#');
+    let n = u32::from_str_radix(s, 16).ok().filter(|_| s.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    match s.len() {
+        6 => Some(((n >> 16) as u8, (n >> 8) as u8, n as u8)),
+        3 => Some((((n >> 8 & 15) * 17) as u8, ((n >> 4 & 15) * 17) as u8, ((n & 15) * 17) as u8)),
+        _ => None,
+    }
 }
 pub const RED: Rgb = (0xe5, 0x6b, 0x62);
 /// Name, for dark, for light.
@@ -31,13 +93,21 @@ impl Theme {
     pub fn new(light: bool, accent: usize, private: bool) -> Theme {
         let a = ACCENTS[accent % ACCENTS.len()];
         if private {
-            return Theme { light: false, bg: (0x1b, 0x18, 0x24), panel: (0x26, 0x22, 0x32), panel2: (0x33, 0x2e, 0x43), line: (0x4a, 0x44, 0x5c), text: (0xed, 0xea, 0xf4), muted: (0xa7, 0xa0, 0xb8), acc: (0xb7, 0x9c, 0xf5) };
+            return Theme { light: false, bg: (0x1b, 0x18, 0x24), panel: (0x26, 0x22, 0x32), panel2: (0x33, 0x2e, 0x43), line: (0x4a, 0x44, 0x5c), text: (0xed, 0xea, 0xf4), muted: (0xa7, 0xa0, 0xb8), acc: (0xb7, 0x9c, 0xf5), ink: (0x1b, 0x18, 0x24) };
         }
         if light {
-            Theme { light, bg: (0xf6, 0xf7, 0xf9), panel: (0xff, 0xff, 0xff), panel2: (0xe9, 0xeb, 0xee), line: (0xd3, 0xd6, 0xdb), text: (0x1f, 0x20, 0x23), muted: (0x65, 0x69, 0x70), acc: a.2 }
+            Theme { light, bg: (0xf6, 0xf7, 0xf9), panel: (0xff, 0xff, 0xff), panel2: (0xe9, 0xeb, 0xee), line: (0xd3, 0xd6, 0xdb), text: (0x1f, 0x20, 0x23), muted: (0x65, 0x69, 0x70), acc: a.2, ink: WHITE }
         } else {
-            Theme { light, bg: (0x20, 0x21, 0x24), panel: (0x2a, 0x2b, 0x2e), panel2: (0x36, 0x37, 0x3a), line: (0x4a, 0x4b, 0x4f), text: (0xe8, 0xea, 0xed), muted: (0x9a, 0x9c, 0x9f), acc: a.1 }
+            Theme { light, bg: (0x20, 0x21, 0x24), panel: (0x2a, 0x2b, 0x2e), panel2: (0x36, 0x37, 0x3a), line: (0x4a, 0x4b, 0x4f), text: (0xe8, 0xea, 0xed), muted: (0x9a, 0x9c, 0x9f), acc: a.1, ink: (0x20, 0x21, 0x24) }
         }
+    }
+    /// From three colours of the user. What could not be read is not taken as it is: nobody may lock himself out.
+    pub fn own(bg: Rgb, text: Rgb, acc: Rgb) -> Theme {
+        let light = bright(bg) > 0.35;
+        let text = if contrast(text, bg) < 3.0 { on(bg) } else { text };
+        let acc = if contrast(acc, bg) < 1.8 { mix(acc, text, 0.55) } else { acc };
+        let (panel, panel2, line) = if light { (mix(bg, WHITE, 0.7), mix(bg, text, 0.07), mix(bg, text, 0.17)) } else { (mix(bg, text, 0.05), mix(bg, text, 0.11), mix(bg, text, 0.21)) };
+        Theme { light, bg, panel, panel2, line, text, muted: mix(bg, text, 0.62), acc, ink: on(acc) }
     }
 }
 
@@ -132,10 +202,16 @@ impl Pen {
             }
         }
     }
-    /// A soft light around (x, y), gone at the distance `far`.
-    pub fn glow(&mut self, x: f32, y: f32, far: f32, c: Rgb, a: f32) {
-        self.op(6, &[x, y, far]);
-        self.rgb(c, a);
+    /// The ground of the home page with two soft lights: each around (x, y), gone at the distance `far`.
+    pub fn glow(&mut self, r: R, bg: Rgb, l: [(f32, f32, f32, Rgb, f32); 2]) {
+        self.op(6, &[r.x, r.y, r.w, r.h]);
+        self.rgb(bg, 1.0);
+        for (x, y, far, c, a) in l {
+            for v in [x, y, far] {
+                self.0.extend_from_slice(&v.to_le_bytes());
+            }
+            self.rgb(c, a);
+        }
     }
     /// Text in one or two lines from the top of `r` on.
     pub fn para(&mut self, s: &str, r: R, size: f32, c: Rgb) {
@@ -148,9 +224,9 @@ impl Pen {
         self.op(11, &[r.x, r.y, r.w, r.h, corner, a]);
         self.say(name);
     }
-    /// All that follows is paler, until `free`.
-    pub fn pale(&mut self, a: f32) {
-        self.op(10, &[a]);
+    /// All that follows in `r` is paler, until `free`. (It needs a picture of that size in between, so not too often.)
+    pub fn pale(&mut self, a: f32, r: R) {
+        self.op(10, &[a, r.x, r.y, r.w, r.h]);
     }
     /// All that follows is painted a bit away from its place, until `free`.
     pub fn shift(&mut self, x: f32, y: f32) {

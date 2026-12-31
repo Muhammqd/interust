@@ -44,10 +44,14 @@ public class Keep extends Service {
     @Override
     public int onStartCommand(Intent i, int flags, int id) {
         startForeground(1, note());
+        runs = true;
         later.removeCallbacksAndMessages(null);
         tick();
         return START_NOT_STICKY;
     }
+
+    /** it is in front with its notification */
+    static volatile boolean runs;
 
     private void tick() {
         if (Fetch.ALL.isEmpty()) {
@@ -66,6 +70,7 @@ public class Keep extends Service {
 
     @Override
     public void onDestroy() {
+        runs = false;
         later.removeCallbacksAndMessages(null);
         super.onDestroy();
     }

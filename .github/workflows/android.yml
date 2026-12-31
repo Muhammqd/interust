@@ -76,15 +76,36 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           v=$(grep -m1 -oP '^version = "\K[0-9.]+' android/Cargo.toml)
-          title="Interust for Android $v (test)"
           # the app reads android.json: is there a newer version, and is what it loaded really this file?
           python3 -I android/news.py "$v" Interust.apk > android.json
-          notes="A test version for phones. Download Interust.apk on the phone and open it. The Windows version is under Releases, Latest."
-          # a "prerelease" is never the latest one, so Interust for Windows does not take it for an update
-          if gh release view android-test >/dev/null 2>&1; then
-            gh release upload android-test Interust.apk --clobber
-            gh release upload android-test android.json --clobber
-            gh release edit android-test --prerelease --title "$title" --notes "$notes"
-          else
-            gh release create android-test Interust.apk android.json --prerelease --latest=false --target "$GITHUB_SHA" --title "$title" --notes "$notes"
+          apk="https://github.com/$GITHUB_REPOSITORY/releases/download/android-test/Interust.apk"
+          {
+            jq -r .notes android.json
+            printf '\n**[Download Interust.apk](%s)** on your phone and open it. For Android 8 or newer.\n' "$apk"
+            printf '\nAndroid asks once whether your browser may install apps. If you have Interust already, it tells you about this version itself.\n'
+            printf '\nThe version for Windows is [here](https://github.com/%s/releases/latest).\n' "$GITHUB_REPOSITORY"
+          } > page.md
+
+          # The release is made new each time, so that it stands at the top of the list. Its address stays the same,
+          # because the app and the project page look there. Never "latest": that is where Windows gets its updates.
+          done=
+          for i in 1 2 3; do
+            gh release delete android-test --yes --cleanup-tag || true
+            sleep 5
+            if gh release create android-test Interust.apk android.json --latest=false --target "$GITHUB_SHA" --title "Interust for Android $v" --notes-file page.md; then done=yes; break; fi
+            sleep 15
+          done
+          [ -n "$done" ] || { echo 'The release could not be made.' >&2; exit 1; }
+          if [ "$(gh release view android-test --json isDraft --jq .isDraft)" = true ]; then gh release edit android-test --draft=false --latest=false; fi
+
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name || true)
+          if [ "$latest" = android-test ]; then
+            gh release edit android-test --prerelease
+          elif [[ "$latest" == v* ]]; then
+            # whoever looks at the Windows version finds the one for phones, too
+            gh release view "$latest" --json body --jq .body > windows.md
+            if ! grep -q android-test windows.md; then
+              printf '\nFor your phone: [Interust for Android](https://github.com/%s/releases/tag/android-test)\n' "$GITHUB_REPOSITORY" >> windows.md
+              gh release edit "$latest" --notes-file windows.md
+            fi
           fi

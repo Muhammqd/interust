@@ -232,6 +232,15 @@ pub fn popup(tab: u64, page: &str, url: &str) -> Say {
     G.with(|g| g.borrow_mut().popup(tab, page, url))
 }
 
+/// Is it sure at once that this window will not open? (`popup` says the same then.)
+pub fn never(tab: u64, url: &str) -> bool {
+    G.with(|g| {
+        let g = g.borrow();
+        let (from, to) = (g.at.get(&tab).map(String::as_str).unwrap_or_default(), host_of(url));
+        !from.is_empty() && !g.free(from) && listed(&to) && !g.wanted.contains(&to)
+    })
+}
+
 /// Is there a link to `url` that was just clicked in this tab?
 pub fn has_link(tab: u64, url: &str) -> bool {
     G.with(|g| g.borrow().link(tab, url).is_some())
@@ -369,5 +378,24 @@ mod tests {
         assert!(g.navigation(3, "https://movies.example/out"));
         assert!(g.navigation(3, "https://imdb.example.net/"));
         assert!(!g.navigation(3, "https://popads.net/"));
+    }
+
+    #[test]
+    fn surely_no_window() {
+        let ad = LIST.lines().nth(5).unwrap();
+        set(true, &[], &[]);
+        let url = format!("https://{ad}/x");
+        assert!(!never(901, &url), "nothing is known of this tab");
+        assert!(navigation(901, "https://news.example/"));
+        assert!(never(901, &url) && !never(901, "https://accounts.google.com/gsi/select") && !never(901, "about:blank"));
+        assert_eq!(popup(901, "https://news.example/", &url), Say::Ad);
+        set(true, &[], &["news.example".into()]);
+        assert!(!never(901, &url), "the user allows this site's popups");
+        set(false, &[], &[]);
+        assert!(!never(901, &url));
+        set(true, &[], &[]);
+        wanted(902, &url);
+        assert!(!never(901, &url), "the user went there on purpose");
+        closed(901);
     }
 }

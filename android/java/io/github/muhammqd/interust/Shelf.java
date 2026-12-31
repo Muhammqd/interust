@@ -40,7 +40,7 @@ final class Shelf implements Paper.Pictures {
         if (name.startsWith("logo:")) {
             if (!kept.containsKey(name)) {
                 if (kept.size() > 60) kept.clear();
-                kept.put(name, BitmapFactory.decodeFile(logo(name.substring(5)).getPath()));
+                kept.put(name, seen(BitmapFactory.decodeFile(logo(name.substring(5)).getPath())));
             }
             return kept.get(name);
         }
@@ -49,6 +49,28 @@ final class Shelf implements Paper.Pictures {
             wallName = name;
         }
         return kept.get("wall");
+    }
+
+    /** Some logos are black on nothing, like the one of GitHub. On a dark ground they need something light behind them. */
+    private static Bitmap seen(Bitmap b) {
+        if (b == null) return null;
+        int w = b.getWidth(), h = b.getHeight(), dark = 0, ink = 0, all = 0;
+        for (int y = 0; y < h; y += Math.max(1, h / 24)) {
+            for (int x = 0; x < w; x += Math.max(1, w / 24)) {
+                int c = b.getPixel(x, y);
+                all++;
+                if (c >>> 24 < 128) continue;
+                ink++;
+                if (((c >> 16 & 255) * 3 + (c >> 8 & 255) * 6 + (c & 255)) / 10 < 80) dark++;
+            }
+        }
+        if (ink == 0 || dark < ink * 0.85 || ink > all * 0.93) return b;
+        int n = Math.max(w, h) * 4 / 3;
+        Bitmap r = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(r);
+        c.drawColor(0xfff1f2f4);
+        c.drawBitmap(b, (n - w) / 2f, (n - h) / 2f, null);
+        return r;
     }
 
     private File logo(String host) {

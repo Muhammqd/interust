@@ -439,14 +439,18 @@ fn build_args(s: &Settings) -> String {
 }
 
 #[cfg(windows)]
-fn tune(b: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+fn tune<'a>(b: WebViewBuilder<'a>, ask: Option<&wvext::Ask>) -> WebViewBuilder<'a> {
     use wry::WebViewBuilderExtWindows;
+    let b = match ask.and_then(|a| a.environment()) {
+        Some(e) => b.with_environment(e),
+        None => b,
+    };
     b.with_additional_browser_args(ARGS.get().cloned().unwrap_or_default())
         // every webview must agree on this, because they share one environment
         .with_browser_extensions_enabled(true)
 }
 #[cfg(not(windows))]
-fn tune(b: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+fn tune<'a>(b: WebViewBuilder<'a>, _: Option<&wvext::Ask>) -> WebViewBuilder<'a> {
     b
 }
 
@@ -964,7 +968,10 @@ enum UserEvent {
     /// from the process that makes the film of a wallpaper, and its number
     Film(u64, maker::Word),
     TrDone(u64, String, Result<Vec<String>, String>),
-    NewTabFrom(u64, String),
+    /// a page asks for a window: the tab, the address, and the number of what waits for the answer
+    NewTabFrom(u64, String, u64),
+    /// a page closed itself
+    PageOver(u64),
     /// this tab was stopped from going there
     NavStopped(u64, String),
     Update(update::State),
@@ -1091,6 +1098,8 @@ struct Tab {
     muted: bool,
     /// the page whose link opened this tab
     opener: String,
+    /// the tab of the page that opened this one as a window of its own and may still talk with it
+    tied: Option<u64>,
     /// address a Google-translated page came from
     tr_from: String,
     /// pages already translated automatically, so Back and Show original are not undone
@@ -1204,7 +1213,7 @@ struct Browser {
     /// when to look for a new version next
     update_at: Instant,
     /// popups (true) and redirects waiting for the page to say what was clicked
-    waiting: Vec<(u64, String, bool, Instant)>,
+    waiting: Vec<(u64, String, bool, Instant, Option<wvext::Ask>)>,
     /// the last one that was blocked: tab, page, address, popup or redirect
     blocked: Option<(u64, String, String, bool)>,
     cpu_applied: u32,
@@ -1716,6 +1725,7 @@ impl Browser {
             tr_seen: HashSet::new(),
             muted: false,
             opener: String::new(),
+            tied: None,
         }
     }
 
@@ -1736,7 +1746,10 @@ impl Browser {
             .replace("__LOOK__", &self.look_json())
     }
 
-    fn make_webview(&self, id: u64, url: Option<&str>, incognito: bool, behind: bool, later: bool) -> wry::Result<WebView> {
+    /// `later`: `url` is opened by the caller. `ask`: the page takes the place of the window that another
+    /// page asked for, and the engine opens the address in it.
+    fn make_webview(&self, id: u64, url: Option<&str>, incognito: bool, behind: bool, later: bool, ask: Option<&wvext::Ask>) -> wry::Result<WebView> {
+        let later = later || ask.is_some();
         let (p_ipc, p_nav, p_title, p_win, p_dl, p_menu, p_load) = (
             self.proxy.clone(),
             self.proxy.clone(),
@@ -1749,7 +1762,7 @@ impl Browser {
         let word = bridge::secret();
         let init = PAGE_JS.replace("__WORD__", &word).replace("__CFG__", &self.cfg.lock().map(|g| g.clone()).unwrap_or_default());
 
-        let mut b = tune(WebViewBuilder::new())
+        let mut b = tune(WebViewBuilder::new(), ask)
             .with_bounds(self.content_bounds())
             .with_hotkeys_zoom(false)
             .with_visible(!behind)
@@ -1769,11 +1782,6 @@ impl Browser {
             })
             .with_document_title_changed_handler(move |t| {
                 let _ = p_title.send_event(UserEvent::Title(id, t));
-            })
-            .with_new_window_req_handler(move |u: String| {
-                popups::asked(id, &u);
-                let _ = p_win.send_event(UserEvent::NewTabFrom(id, u));
-                false
             });
         if !incognito {
             for e in &self.extensions {
@@ -1821,7 +1829,18 @@ impl Browser {
             };
             let _ = p_ipc.send_event(ev);
         });
-        let (p_url, p_fs) = (self.proxy.clone(), self.proxy.clone());
+        wvext::on_new_window(
+            &wv,
+            move |u| popups::never(id, u),
+            move |u, n| {
+                popups::asked(id, &u);
+                let _ = p_win.send_event(UserEvent::NewTabFrom(id, u, n));
+            },
+        );
+        let (p_url, p_fs, p_over) = (self.proxy.clone(), self.proxy.clone(), self.proxy.clone());
+        wvext::on_close(&wv, move || {
+            let _ = p_over.send_event(UserEvent::PageOver(id));
+        });
         wvext::on_source(&wv, move |u| {
             let _ = p_url.send_event(UserEvent::Url(id, u));
         });
@@ -1839,6 +1858,11 @@ impl Browser {
                 let _ = p_offer.send_event(UserEvent::DlOffer(id, Box::new(o)));
             },
         );
+        if let (Some(a), Some(u)) = (ask, url) {
+            if !a.join(&wv) {
+                let _ = wv.load_url(u); // on its own then, without the page that asked
+            }
+        }
         if let Some(line) = wvext::line(&wv) {
             taken::watch(&line, id, incognito, self.dl_ears(id));
             if self.settings.dl_limit_kb > 0 {
@@ -1858,18 +1882,19 @@ impl Browser {
     // ---------------------------------------------------------- tabs & groups
 
     fn new_tab(&mut self, url: Option<String>, incognito: bool, group: Option<u64>) {
-        self.open_tab(url, incognito, group, false);
+        self.open_tab(url, incognito, group, false, None);
     }
 
-    /// `behind`: load it without leaving the current tab.
-    fn open_tab(&mut self, url: Option<String>, incognito: bool, group: Option<u64>, behind: bool) {
+    /// `behind`: load it without leaving the current tab. `ask`: the page that asked for it is waiting.
+    fn open_tab(&mut self, url: Option<String>, incognito: bool, group: Option<u64>, behind: bool, ask: Option<wvext::Ask>) {
         self.next_id += 1;
         let id = self.next_id;
         if let Some(u) = url.as_deref().filter(|_| !popups::is_fresh(id)) {
             popups::wanted(id, u);
         }
         // our own home page needs no web engine
-        let page = if url.is_some() || self.web_home() { self.make_page(id, url.as_deref(), incognito, behind).map(Some) } else { Ok(None) };
+        let page = if url.is_some() || self.web_home() { self.make_page(id, url.as_deref(), incognito, behind, ask.as_ref()).map(Some) } else { Ok(None) };
+        drop(ask); // the page that asked goes on, and the new one begins
         if let Ok(wv) = page {
             let new_page = wv.is_some();
             if !behind && self.active < self.tabs.len() {
@@ -1925,7 +1950,7 @@ impl Browser {
         self.tabs[i].id = id;
         popups::closed(old);
         popups::wanted(id, url);
-        match self.make_page(id, Some(url), incog, true) {
+        match self.make_page(id, Some(url), incog, true, None) {
             Ok(wv) => {
                 // (making it lets other things happen meanwhile)
                 let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
@@ -1947,23 +1972,23 @@ impl Browser {
     }
 
     /// The engine may just be ending when the first page after a while is wanted; then it is asked again.
-    fn make_page(&mut self, id: u64, url: Option<&str>, incog: bool, behind: bool) -> wry::Result<WebView> {
+    fn make_page(&mut self, id: u64, url: Option<&str>, incog: bool, behind: bool, ask: Option<&wvext::Ask>) -> wry::Result<WebView> {
         self.visited |= url.is_some_and(|u| !u.starts_with("about:"));
         self.tidy = None;
         // a new engine gets the cookies of the one before first, so it does not open the address by itself
-        let kept = if self.kept_due && !incog && url.is_some_and(|u| !u.starts_with("about:")) {
+        let kept = if self.kept_due && !incog && ask.is_none() && url.is_some_and(|u| !u.starts_with("about:")) {
             self.kept_due = false;
             self.kept.borrow_mut().take().filter(|k| !k.is_empty())
         } else {
             None
         };
-        let mut r = self.make_webview(id, url, incog, behind, kept.is_some());
+        let mut r = self.make_webview(id, url, incog, behind, kept.is_some(), ask);
         for _ in 0..4 {
             if r.is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(400));
-            r = self.make_webview(id, url, incog, behind, kept.is_some());
+            r = self.make_webview(id, url, incog, behind, kept.is_some(), ask);
         }
         if let (Ok(w), Some(k), Some(u)) = (&r, kept, url) {
             wvext::give_cookies(w, &k);
@@ -2057,7 +2082,7 @@ impl Browser {
         }
         self.next_id += 1;
         let view = self.next_id;
-        let Ok(w) = self.make_page(view, Some("about:blank"), taken::is_incognito(id), true) else { return };
+        let Ok(w) = self.make_page(view, Some("about:blank"), taken::is_incognito(id), true, None) else { return };
         if let (Some(line), Some((url, refer))) = (wvext::line(&w), taken::expect(id, view)) {
             if self.settings.dl_limit_kb == 0 {
                 taken::arm(&line, true); // (otherwise it is already)
@@ -2133,7 +2158,7 @@ impl Browser {
     fn need_engine(&mut self) {
         if self.engine_view().is_none() {
             self.next_id += 1;
-            self.helper = self.make_page(self.next_id, Some("about:blank"), false, true).ok();
+            self.helper = self.make_page(self.next_id, Some("about:blank"), false, true, None).ok();
             // (they stay due: the first website gets them too)
             if let (true, Some(w), Some(k)) = (self.kept_due, &self.helper, self.kept.borrow().as_ref()) {
                 wvext::give_cookies(w, k);
@@ -2762,7 +2787,7 @@ impl Browser {
             "open_tab" => {
                 let u = s("url");
                 if u.starts_with("http://") || u.starts_with("https://") {
-                    self.open_tab(Some(u), v["incog"].as_bool().unwrap_or(false), None, true);
+                    self.open_tab(Some(u), v["incog"].as_bool().unwrap_or(false), None, true, None);
                 }
             }
             "lens" => {
@@ -3087,7 +3112,7 @@ impl Browser {
                 let url = s("url");
                 if url.starts_with("http://") || url.starts_with("https://") {
                     let incog = self.tabs.get(self.active).is_some_and(|t| t.incognito);
-                    self.open_tab(Some(url), incog, None, true);
+                    self.open_tab(Some(url), incog, None, true, None);
                 }
             }
             "copy" => native::copy(&s("text")),
@@ -3653,7 +3678,7 @@ impl Browser {
         if let Some(w) = std::mem::take(&mut self.tabs[i].webview).0 {
             wvext::close(&w);
         }
-        let page = self.make_page(new, None, incog, true);
+        let page = self.make_page(new, None, incog, true, None);
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         let ok = page.is_ok();
         let t = &mut self.tabs[i];
@@ -3794,7 +3819,7 @@ impl Browser {
             return;
         }
         if !text.trim().is_empty() {
-            self.open_from(id, translate::google_text(text.trim(), &to));
+            self.open_from(id, translate::google_text(text.trim(), &to), None, false);
             return;
         }
         let u = self.tabs[i].url.clone();
@@ -4380,7 +4405,7 @@ impl Browser {
     }
 
     /// A page asks for a new window.
-    fn on_popup(&mut self, src: u64, url: String) {
+    fn on_popup(&mut self, src: u64, url: String, ask: Option<wvext::Ask>) {
         let page = self.tabs.iter().find(|t| t.id == src).map(|t| t.url.clone()).unwrap_or_default();
         let from_extension = url.starts_with("chrome-extension://") && page.starts_with("chrome-extension://");
         if !(url.starts_with("http://") || url.starts_with("https://") || from_extension) {
@@ -4389,7 +4414,8 @@ impl Browser {
         match popups::popup(src, &page, &url) {
             popups::Say::Link => {
                 popups::fresh(self.next_id + 1, &page, false);
-                self.open_from(src, url);
+                let tied = ask.as_ref().is_some_and(|a| a.sized());
+                self.open_from(src, url, ask, tied);
             }
             popups::Say::Open(strict) => {
                 // many windows from one click
@@ -4398,32 +4424,34 @@ impl Browser {
                 }
                 self.last_popup = Instant::now();
                 popups::fresh(self.next_id + 1, &page, strict);
-                self.open_from(src, url);
+                self.open_from(src, url, ask, true);
             }
-            popups::Say::Wait => self.wait_popup(src, url, true),
+            popups::Say::Wait => self.wait_popup(src, url, true, ask),
             popups::Say::Ad => self.popup_blocked(src, url, true),
         }
     }
 
-    /// Opens an address in a new tab next to what tab `src` belongs to.
-    fn open_from(&mut self, src: u64, url: String) {
+    /// Opens an address in a new tab next to what tab `src` belongs to. `tied`: the two pages need each other.
+    fn open_from(&mut self, src: u64, url: String, ask: Option<wvext::Ask>, tied: bool) {
         let (inc, grp, opener) = self
             .tabs
             .iter()
             .find(|t| t.id == src)
             .map(|t| (t.incognito, t.group, t.url.clone()))
             .unwrap_or((false, None, String::new()));
-        self.new_tab(Some(url), inc, grp);
-        if let Some(t) = self.tabs.last_mut() {
+        let (tied, id) = (tied && ask.is_some(), self.next_id + 1);
+        self.open_tab(Some(url), inc, grp, false, ask);
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             t.opener = opener;
+            t.tied = tied.then_some(src);
         }
     }
 
-    fn wait_popup(&mut self, tab: u64, url: String, popup: bool) {
+    fn wait_popup(&mut self, tab: u64, url: String, popup: bool, ask: Option<wvext::Ask>) {
         if self.waiting.len() >= 8 {
             return;
         }
-        self.waiting.push((tab, url, popup, Instant::now()));
+        self.waiting.push((tab, url, popup, Instant::now(), ask));
         let p = self.proxy.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(250));
@@ -4432,18 +4460,52 @@ impl Browser {
     }
 
     fn check_popups(&mut self) {
-        let (due, later) = std::mem::take(&mut self.waiting).into_iter().partition(|w: &(u64, String, bool, Instant)| w.3.elapsed() >= Duration::from_millis(240));
+        let (due, later) = std::mem::take(&mut self.waiting).into_iter().partition(|w: &(u64, String, bool, Instant, Option<wvext::Ask>)| w.3.elapsed() >= Duration::from_millis(240));
         self.waiting = later;
-        for (tab, url, popup, _) in due {
+        for (tab, url, popup, _, ask) in due {
             if !popups::has_link(tab, &url) {
-                self.popup_blocked(tab, url, popup);
+                if ask.is_some() {
+                    // The page may stand still while it waits for its window, and with it the word from a
+                    // frame inside it. So it gets none, and a moment more; a tab would stand alone then.
+                    drop(ask);
+                    self.wait_popup(tab, url, popup, None);
+                } else {
+                    self.popup_blocked(tab, url, popup);
+                }
             } else if popup {
-                self.on_popup(tab, url);
+                self.on_popup(tab, url, ask);
             } else if let Some(t) = self.tabs.iter().find(|t| t.id == tab) {
                 popups::wanted(tab, &url);
                 let _ = t.webview.load_url(&url);
             }
         }
+    }
+
+    /// A page closed itself. That counts for windows that a page opened: signing in is done, for example,
+    /// and the page that wanted it comes back to the front. Any other tab belongs to the user.
+    fn page_over(&mut self, id: u64) {
+        let Some(t) = self.tabs.iter().find(|t| t.id == id).filter(|t| !t.opener.is_empty()) else { return };
+        let (url, front) = (t.url.clone(), self.tabs.get(self.active).is_some_and(|t| t.id == id));
+        let from = |o: &&Tab| o.id != id && if t.tied.is_some() { t.tied == Some(o.id) } else { o.url == t.opener };
+        let back = self.tabs.iter().find(from).map(|o| o.id);
+        if self.tabs.len() == 1 {
+            self.new_tab(None, false, None);
+        }
+        self.close_tab(id);
+        if self.closed.last() == Some(&url) {
+            self.closed.pop(); // nothing to come back to
+        }
+        if let Some(i) = self.tabs.iter().position(|t| Some(t.id) == back).filter(|&i| front && i != self.active) {
+            self.activate(i);
+            self.push_state();
+        }
+    }
+
+    /// Two pages that work together, one opened by the other: neither may be put to sleep meanwhile.
+    fn working(&self, t: &Tab) -> bool {
+        let long = Duration::from_secs(1800);
+        let pair = |a: &Tab, b: &Tab| a.tied == Some(b.id) && a.last_active.elapsed().min(b.last_active.elapsed()) < long;
+        self.tabs.iter().any(|o| pair(o, t) || pair(t, o))
     }
 
     /// A tab was about to leave for an ad.
@@ -4470,7 +4532,7 @@ impl Browser {
         } else if popups::listed(&host_of(&url)) {
             self.popup_blocked(id, url, false);
         } else {
-            self.wait_popup(id, url, false);
+            self.wait_popup(id, url, false, None);
         }
     }
 
@@ -4495,7 +4557,7 @@ impl Browser {
                 popups::wanted(tab, &url);
                 let _ = t.webview.load_url(&url);
             }
-            _ => self.open_from(tab, url),
+            _ => self.open_from(tab, url, None, false),
         }
     }
 
@@ -5278,6 +5340,7 @@ impl Browser {
                     && !t.discarded
                     && !t.url.is_empty()
                     && t.last_active.elapsed() > Duration::from_secs(min_secs)
+                    && !self.working(t)
             })
             .collect();
         idx.sort_by_key(|&i| self.tabs[i].last_active);
@@ -5611,7 +5674,11 @@ impl Browser {
                     self.handle_key(&k)
                 }
             }
-            UserEvent::NewTabFrom(id, u) => self.on_popup(id, u),
+            UserEvent::NewTabFrom(id, u, n) => {
+                let ask = wvext::ask(n);
+                self.on_popup(id, u, ask)
+            }
+            UserEvent::PageOver(id) => self.page_over(id),
             UserEvent::NavStopped(id, u) => self.on_nav_stopped(id, u),
             UserEvent::PopupCheck => self.check_popups(),
             UserEvent::Front => self.check_front(),

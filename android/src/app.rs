@@ -9,12 +9,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::groups::{Drag, Group};
 use crate::keys::Keys;
 use crate::news::News;
 use crate::passwords::Vault;
-use crate::pen::{Pen, Theme, ACCENTS, R};
+use crate::pen::{Pen, Rgb, Theme, ACCENTS, PRESETS, R};
 use crate::popups::{self, Say};
 use crate::shared::*;
+use crate::tint::Slide;
 use crate::tongue::Tongue;
 use crate::translate::LANGS;
 use crate::values::{speed, LIMITS};
@@ -23,6 +25,13 @@ use crate::{guess, siteicon};
 /// So many tabs keep their page in memory; the others are asleep and open again when they are looked at.
 const AWAKE: usize = 3;
 pub const BAR: f32 = 56.0;
+/// The row of buttons, or the only bar, at the lower edge.
+pub const LOW: f32 = 50.0;
+/// The address bar when it lies above that row.
+pub const LOW_BAR: f32 = 48.0;
+/// The round pieces of the layout "Compact".
+pub const FLOAT: f32 = 60.0;
+pub const LAYOUTS: [&str; 4] = ["Classic", "Compact", "Bottom", "Top"];
 pub const ROW: f32 = 60.0;
 /// The finger may tremble so far and it is still a tap.
 const SLOP: f32 = 9.0;
@@ -55,11 +64,18 @@ pub struct Tab {
     pub desktop: bool,
     /// the page before Google translated it
     pub tr_from: String,
+    /// the group it belongs to; 0: none
+    pub group: u64,
 }
 #[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
 struct Kept {
     tabs: Vec<(String, String)>,
     active: usize,
+    groups: Vec<Group>,
+    /// the groups of the tabs above, and before which of them the home page lies
+    of: Vec<u64>,
+    home: Vec<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -94,10 +110,31 @@ pub struct Settings {
     pub translate: u8,
     pub tongue: String,
     pub tongue_key: bool,
+    /// where the bars are, see LAYOUTS
+    pub layout: u8,
+    /// load large files in several parts at once
+    pub parts: bool,
+    /// cookies: 0 all, 1 only of the website itself, 2 none
+    pub cookies: u8,
+    /// scripts that may not run: 0 none, 1 those of other websites, 2 all
+    pub scripts: u8,
+    /// websites may not recognize the phone
+    pub print: bool,
+    /// forget the cookies when Interust is closed
+    pub forget: bool,
+    /// Google Safe Browsing
+    pub safe: bool,
+    /// the user's own colours: ground, text, main colour (`theme` 3)
+    pub own: [Rgb; 3],
+    /// where downloads go (empty: the Downloads folder), and what it is called
+    pub dir: String,
+    pub dir_name: String,
+    /// the hours for "Download later", from and to
+    pub night: (u8, u8),
 }
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { engine: 0, suggest: true, theme: 0, accent: 0, ads: true, trackers: true, popups: true, keys: true, off: Vec::new(), allowed: Vec::new(), zoom: 100, desktop: false, limit: 0, wall: 0, soft: true, updates: true, translate: 1, tongue: String::new(), tongue_key: false }
+        Settings { engine: 0, suggest: true, theme: 0, accent: 0, ads: true, trackers: true, popups: true, keys: true, off: Vec::new(), allowed: Vec::new(), zoom: 100, desktop: false, limit: 0, wall: 0, soft: true, updates: true, translate: 1, tongue: String::new(), tongue_key: false, layout: 0, parts: true, cookies: 1, scripts: 0, print: true, forget: false, safe: true, own: [PRESETS[1].1, PRESETS[1].2, PRESETS[1].3], dir: String::new(), dir_name: String::new(), night: (1, 7) }
     }
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -121,6 +158,8 @@ pub enum How {
     Waits,
     Done,
     Failed,
+    /// for the hours the user has chosen
+    Later,
 }
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 #[serde(default)]
@@ -136,9 +175,16 @@ pub struct Down {
     pub got: u64,
     /// 0: the server does not say
     pub size: u64,
+    /// what is missing, from where to where, if it is not just all after `got`
+    pub todo: Vec<(u64, u64)>,
     pub how: How,
     pub why: String,
     pub time: u64,
+    /// only in those hours
+    pub later: bool,
+    /// the tab whose page has made this file itself; 0: it comes from a server
+    #[serde(skip)]
+    pub tab: u64,
     #[serde(skip)]
     pub speed: u64,
 }
@@ -178,6 +224,14 @@ pub enum Sheet {
     Imported(usize),
     /// what is new in the version that is out, or in this one
     News,
+    /// a tab; the group it goes into; a group; its colour
+    Tab(u64),
+    Into(u64),
+    Group(u64),
+    Tint(u64),
+    Memory,
+    /// one of the own colours
+    Tint3(usize),
 }
 /// One line of the settings.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -193,6 +247,11 @@ pub enum Set {
     Ads,
     Trackers,
     Popups,
+    Cookies,
+    Scripts,
+    Print,
+    Clean,
+    Safe,
     Forget,
     ClearHistory,
     ClearAll,
@@ -203,6 +262,15 @@ pub enum Set {
     Zoom,
     Desktop,
     Limit,
+    Folder,
+    NightFrom,
+    NightTo,
+    Ready,
+    OwnGround,
+    OwnText,
+    OwnMain,
+    Parts,
+    Layout,
     Tongue,
     TongueHow,
     TongueKey,
@@ -220,6 +288,8 @@ pub enum Line {
     Key(usize),
     Never(String),
     Set(Set),
+    /// four small phones to choose from
+    Layout,
     Empty(&'static str),
 }
 
@@ -284,6 +354,7 @@ pub enum Act {
     KeyTrash,
     NewsGo,
     NewsLater,
+    NewsStop,
     NewsRead,
     NewsLook,
     Translate,
@@ -295,6 +366,27 @@ pub enum Act {
     Shield,
     Set(Set),
     Choose(Set, usize),
+    TabInto(u64),
+    /// this tab goes into this group (0: into none)
+    GroupPut(u64, u64),
+    GroupNew(u64),
+    GroupFold(u64),
+    GroupMenu(u64),
+    GroupTab(u64),
+    GroupName(u64),
+    GroupTint(u64),
+    GroupPaint(u64, usize),
+    GroupApart(u64),
+    GroupClose(u64),
+    LinkSave,
+    Memory,
+    Lean,
+    SaveLater,
+    DownLater(u64),
+    Tint(usize),
+    TintCode(usize),
+    /// one of the slides of a colour
+    Slide(usize),
     PopupOpen,
     PopupAlways,
     ShowPopup(String, String),
@@ -325,8 +417,14 @@ pub struct App {
     pub private: bool,
     pub w: f32,
     pub h: f32,
+    /// the keyboard is there
+    kb: bool,
     pub tabs: Vec<Tab>,
     pub active: usize,
+    pub groups: Vec<Group>,
+    /// the cookies of last time are being deleted; until then nothing opens
+    wash: bool,
+    seed: u32,
     next: u64,
     clock: u64,
     pub history: Vec<HistoryItem>,
@@ -360,11 +458,22 @@ pub struct App {
     /// how far the list can go; worked out while painting
     pub most: Cell<f32>,
     touch: Option<Touch>,
+    /// a tab that hangs on the finger
+    pub drag: Option<Drag>,
+    slide: Option<Slide>,
+    /// the colour that is being chosen, as its slides say it
+    pub tint: [f32; 3],
     /// a screen or a sheet comes up: 0 to 1
     pub show: f32,
     pub rise: f32,
     /// memory of Interust, free memory of the phone, in MB; requests stopped on this page
     pub mem: (u64, u64, u64),
+    /// what the first of these consists of
+    pub mem_of: Vec<(String, u64)>,
+    /// Interust is not in front; the web engine was started; which quiet moment it is, and what was the case before
+    away: bool,
+    woken: bool,
+    quiet: (u64, bool, bool),
     dark: bool,
     /// minutes that the clock here is ahead of the one in London
     pub zone: i64,
@@ -400,9 +509,9 @@ fn file_name(n: &str) -> String {
 impl App {
     pub fn new(dir: PathBuf, private: bool) -> App {
         let mut a = App {
-            dir, private, w: 0.0, h: 0.0, tabs: Vec::new(), active: 0, next: 1, clock: 0, history: Vec::new(), marks: Vec::new(), sites: Vec::new(), set: Settings::default(), downs: Vec::new(), keys: Keys::default(), news: News::default(), tr: Tongue::default(), lang: String::new(), closed: Vec::new(), hidden: Vec::new(), logos: HashSet::new(),
-            over: Over::None, sheet: Sheet::None, typed: String::new(), rows: Vec::new(), query: String::new(), lines: Vec::new(), find: None, note: None, scroll: 0.0, speed: 0.0, frame: 0.0, most: Cell::new(0.0), touch: None, show: 1.0, rise: 1.0,
-            mem: (0, 0, 0), dark: true, zone: 0, version: String::new(), changed: true, dirty: false, out: Vec::new(),
+            dir, private, w: 0.0, h: 0.0, kb: false, tabs: Vec::new(), active: 0, groups: Vec::new(), wash: false, seed: now() as u32 ^ std::process::id().rotate_left(16), next: 1, clock: 0, history: Vec::new(), marks: Vec::new(), sites: Vec::new(), set: Settings::default(), downs: Vec::new(), keys: Keys::default(), news: News::default(), tr: Tongue::default(), lang: String::new(), closed: Vec::new(), hidden: Vec::new(), logos: HashSet::new(),
+            over: Over::None, sheet: Sheet::None, typed: String::new(), rows: Vec::new(), query: String::new(), lines: Vec::new(), find: None, note: None, scroll: 0.0, speed: 0.0, frame: 0.0, most: Cell::new(0.0), touch: None, drag: None, slide: None, tint: [0.0; 3], show: 1.0, rise: 1.0,
+            mem: (0, 0, 0), mem_of: Vec::new(), away: false, woken: false, quiet: (0, false, false), dark: true, zone: 0, version: String::new(), changed: true, dirty: false, out: Vec::new(),
         };
         a.keys.vault = Vault::new(&a.dir);
         a.history = a.read("history.json");
@@ -413,18 +522,24 @@ impl App {
         if !private {
             a.downs = a.read("downloads.json");
             // Android has ended the program meanwhile
-            a.downs.iter_mut().filter(|d| d.how == How::Runs).for_each(|d| d.how = How::Waits);
+            a.downs.iter_mut().filter(|d| d.how == How::Runs).for_each(|d| d.how = if d.later { How::Later } else { How::Waits });
             let k: Kept = a.read("tabs.json");
-            for (url, title) in k.tabs.into_iter().take(200) {
-                let home = !web(&url);
+            for (i, (url, title)) in k.tabs.into_iter().take(200).enumerate() {
+                let there = web(&url);
                 let t = a.fresh();
-                (t.home, t.url, t.title) = (home, if home { String::new() } else { url }, title);
+                t.home = !there || k.home.get(i) == Some(&true);
+                if there {
+                    (t.url, t.title) = (url, title);
+                }
+                t.group = k.of.get(i).copied().unwrap_or(0);
             }
             a.active = k.active.min(a.tabs.len().max(1) - 1);
+            a.groups = k.groups;
         }
         if a.tabs.is_empty() {
             a.fresh();
         }
+        a.arrange();
         a.apply();
         a
     }
@@ -445,8 +560,9 @@ impl App {
         }
     }
     fn save(&mut self) {
-        let tabs = self.tabs.iter().map(|t| if t.home { Default::default() } else { (t.url.clone(), t.title.clone()) }).collect();
-        self.write("tabs.json", &Kept { tabs, active: self.active });
+        let tabs = self.tabs.iter().map(|t| (t.url.clone(), t.title.clone())).collect();
+        let of = self.tabs.iter().map(|t| t.group).collect();
+        self.write("tabs.json", &Kept { tabs, active: self.active, groups: self.groups.clone(), of, home: self.tabs.iter().map(|t| t.home).collect() });
         if std::mem::take(&mut self.dirty) {
             self.write("history.json", &self.history);
         }
@@ -463,6 +579,10 @@ impl App {
         self.write("settings.json", &self.set);
     }
     pub fn theme(&self) -> Theme {
+        if self.set.theme == 3 && !self.private {
+            let [bg, text, acc] = self.set.own;
+            return Theme::own(bg, text, acc);
+        }
         let light = match self.set.theme {
             1 => false,
             2 => true,
@@ -477,12 +597,20 @@ impl App {
         self.tabs.push(Tab { id, home: true, load: 100, desktop, ..Default::default() });
         self.tabs.last_mut().unwrap()
     }
+    /// There is no window, only work to do.
+    pub fn asleep(&mut self, v: &Value) {
+        self.zone = v["zone"].as_i64().unwrap_or(self.zone);
+        if self.w == 0.0 {
+            self.away = true;
+        }
+    }
     /// Android has closed the window and all pages with it.
     pub fn windows_gone(&mut self) {
         for t in &mut self.tabs {
             (t.awake, t.back, t.fwd, t.load) = (false, false, false, 100);
         }
         self.hidden.clear();
+        (self.drag, self.slide) = (None, None);
         (self.over, self.sheet, self.touch, self.find, self.note) = (Over::None, Sheet::None, None, None, None);
         self.changed = true;
     }
@@ -525,7 +653,13 @@ impl App {
                 self.version = s("version").into();
                 self.lang = s("lang").into();
                 self.changed = true;
+                // it was closed, and not just put aside by Android
+                self.wash = v["fresh"] == true && self.set.forget && !self.private;
+                if self.wash {
+                    self.act(json!({"a": "wipe", "say": true}));
+                }
                 self.news_start();
+                self.night_go();
                 self.logos = v["logos"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
                 self.want_logos();
             }
@@ -534,12 +668,12 @@ impl App {
                 self.changed = true;
             }
             "size" => {
-                (self.w, self.h) = (f("w"), f("h"));
+                (self.w, self.h, self.kb) = (f("w"), f("h"), v["kb"] == true);
                 self.settle();
             }
             "touch" => {
                 more["take"] = json!(self.touched(s("k"), f("x"), f("y"), v["t"].as_f64().unwrap_or(0.0)));
-                more["hold"] = json!(s("k") == "down" && self.touch.as_ref().is_some_and(|t| !t.off));
+                more["hold"] = json!(self.touch.as_ref().is_some_and(|t| !t.off));
             }
             "hold" => self.held(),
             "frame" => self.glide(v["t"].as_f64().unwrap_or(0.0)),
@@ -565,7 +699,10 @@ impl App {
                 Over::None if self.find.is_some() => self.tap(Act::FindNext(true)),
                 _ => self.act(json!({"a": "nokeys"})),
             },
-            "back" => self.back(),
+            "back" => {
+                self.drag = None;
+                self.back()
+            }
             // ---- from the pages
             "url" => {
                 let u = s("url").to_string();
@@ -609,6 +746,7 @@ impl App {
                 if let Some((u, t)) = page.filter(|p| web(&p.0)) {
                     self.seen(&u, &t, true);
                     self.key_loaded(n("id"), &u);
+                    self.news_time();
                 }
                 self.save();
             }
@@ -640,13 +778,16 @@ impl App {
             "close" => self.shut(n("id")),
             // its page needed too much memory or broke down
             "gone" => {
-                let t0 = now();
+                let (t0, away) = (now(), self.away);
                 if let Some(t) = self.find_tab(&v["id"]) {
                     (t.awake, t.back, t.fwd, t.load) = (false, false, false, 100);
-                    if t0 < t.broke + 20 {
+                    if away {
+                        // Android took it away while nobody saw it
+                    } else if t0 < t.broke + 20 {
                         t.home = true; // again and again: stay out of it
+                    } else {
+                        t.broke = t0;
                     }
-                    t.broke = t0;
                 }
             }
             "outside" if self.calm() => self.sheet = Sheet::Ask(s("url").into()),
@@ -662,7 +803,13 @@ impl App {
                     (f.1, f.2) = (n("i") as u32, n("n") as u32);
                 }
             }
+            "night" => self.night_go(),
+            "nightstop" => self.night_stop(),
+            "dir" => self.folder(v),
+            "washed" => self.wash = false,
             "say" => self.say(s("t"), None),
+            // where a pasted link leads: to a page, or nowhere
+            "nofile" => self.say(if v["page"] == true { "This link leads to a page, not to a file" } else { "Nothing could be found there" }, Some(("Open", Act::OpenTab(s("url").into())))),
             // ---- from the phone
             "visit" if web(s("url")) => {
                 self.closer();
@@ -683,7 +830,12 @@ impl App {
                 self.go(s("t"));
             }
             "newtab" => self.tap(Act::New),
-            "mem" => self.mem = (n("own"), n("free"), n("stopped")),
+            "mem" => {
+                self.mem = (n("own"), n("free"), n("stopped"));
+                self.mem_of = Vec::deserialize(&v["of"]).unwrap_or_default();
+            }
+            // nobody has done anything for a while
+            "idle" if n("n") == self.quiet.0 => self.rest(),
             "form" => self.form(s("id"), &v["v"]),
             "wall" => {
                 self.set.wall = self.set.wall.wrapping_add(1).max(1);
@@ -699,21 +851,33 @@ impl App {
                 self.act(json!({"a": "icon", "host": s("host"), "urls": l}));
             }
             // ---- downloads
-            "offer" if web(s("url")) => {
-                let d = Down { url: s("url").into(), name: file_name(s("name")), kind: s("type").into(), page: s("page").into(), size: v["size"].as_u64().unwrap_or(0), ..Default::default() };
-                self.over = Over::None;
+            "offer" if web(s("url")) || n("tab") > 0 => {
+                let d = Down { url: s("url").into(), name: file_name(s("name")), kind: s("type").into(), page: s("page").into(), size: v["size"].as_u64().unwrap_or(0), tab: n("tab"), ..Default::default() };
+                if self.over != Over::Downs {
+                    self.over = Over::None;
+                }
+                // the tab was opened for the file alone: no page will come there
+                let t = self.front();
+                if !t.home && !t.back && t.title.is_empty() && t.url == d.url {
+                    (t.home, t.awake, t.url) = (true, false, String::new());
+                    let id = t.id;
+                    self.act(json!({"a": "close", "id": id}));
+                }
                 self.sheet = Sheet::Save(d);
             }
             "got" | "saved" | "lost" => self.down_word(v),
             "pause" => {
+                self.away = true;
                 self.key_away(true);
                 self.dirty = true;
                 self.save();
                 self.write("downloads.json", &self.downs);
             }
             "resume" => {
+                self.away = false;
                 self.key_away(false);
                 self.news_back();
+                self.night_go();
             }
             // Android needs memory
             "trim" => self.sleep(1),
@@ -726,15 +890,20 @@ impl App {
             self.rise = 0.0;
         }
         self.key_tidy();
+        self.news_tidy();
+        self.arrange();
         self.wake();
+        self.calms();
         let t = self.tab();
         let page = !t.home && self.over == Over::None;
         more["web"] = json!(if page { t.id } else { 0 });
-        more["top"] = json!(BAR);
+        let (top, low) = self.edges();
+        (more["top"], more["low"]) = (json!(top), json!(low));
+        more["rim"] = json!(self.rims().map(android));
         if let Some((r, hint, text)) = self.field().filter(|_| self.sheet == Sheet::None) {
             more["edit"] = json!({"r": [r.x, r.y, r.w, r.h], "hint": hint, "text": text});
         }
-        more["frame"] = json!((self.speed != 0.0 && self.touch.is_none()) || self.show < 1.0 || self.rise < 1.0 || (self.news.drop < 1.0 && self.news_shown()));
+        more["frame"] = json!(self.drag_rolls() != 0.0 || (self.speed != 0.0 && self.touch.is_none()) || self.show < 1.0 || self.rise < 1.0 || (self.news.drop < 1.0 && self.news_shown()));
         if std::mem::take(&mut self.changed) {
             more["set"] = self.for_android();
         }
@@ -743,8 +912,9 @@ impl App {
     }
     fn for_android(&self) -> Value {
         let (s, t) = (&self.set, self.theme());
-        let c = |c: crate::pen::Rgb| 0xff00_0000u32 as i32 | (c.0 as i32) << 16 | (c.1 as i32) << 8 | c.2 as i32;
+        let c = android;
         json!({"light": t.light, "bg": c(t.bg), "panel": c(t.panel), "text": c(t.text), "muted": c(t.muted), "acc": c(t.acc), "zoom": s.zoom, "limit": s.limit, "wall": s.wall,
+            "parts": s.parts, "cookies": s.cookies, "safe": s.safe, "early": crate::guard::script(s.print, s.scripts, &s.off, self.seed),
             "js": if s.ads { PHONE_JS } else { "" }, "off": s.off, "pw": if s.keys { crate::keys::script() } else { String::new() } + "\n" + &self.tr_script()})
     }
     fn seen(&mut self, url: &str, title: &str, new: bool) {
@@ -767,7 +937,9 @@ impl App {
         let t = &mut self.tabs[self.active];
         t.seen = c;
         if !t.home && !t.awake {
-            if web(&t.url) {
+            if web(&t.url) && (self.wash || self.away) {
+                // in a moment, or when somebody looks at it
+            } else if web(&t.url) {
                 (t.awake, t.load) = (true, 0);
                 let v = json!({"a": "open", "id": t.id, "url": t.url, "desktop": t.desktop});
                 self.out.push(v);
@@ -776,6 +948,43 @@ impl App {
             }
         }
         self.sleep(AWAKE);
+    }
+    /// Nothing is read any more, because the home page or another app is in front: soon the pages can go.
+    fn calms(&mut self) {
+        self.woken |= self.tabs.iter().any(|t| t.awake);
+        let now = (self.away, self.tab().home);
+        if now == (self.quiet.1, self.quiet.2) {
+            return;
+        }
+        self.quiet = (self.quiet.0 + 1, now.0, now.1);
+        if self.woken && (now.0 || now.1) {
+            // (somebody who only looks something up in another app finds all as it was)
+            self.act(json!({"a": "idle", "n": self.quiet.0, "ms": if now.1 { 60_000 } else { 300_000 }}));
+        }
+    }
+    /// The pages that nobody sees go to sleep. What the web engine holds beside them Android gives back only when
+    /// the program ends, so it does that, as soon as nobody sees that either.
+    fn rest(&mut self) {
+        let (front, home) = (self.tab().id, self.tab().home);
+        let l: Vec<_> = self.tabs.iter_mut().filter(|t| t.awake && (home || t.id != front)).map(|t| {
+            (t.awake, t.load) = (false, 100);
+            t.id
+        }).collect();
+        for id in l {
+            self.act(json!({"a": "sleep", "id": id}));
+        }
+        if self.away && home && !self.private && self.downs.iter().all(|d| d.how != How::Runs) {
+            self.save();
+            self.act(json!({"a": "exit", "ids": self.tabs.iter().map(|t| t.id).collect::<Vec<_>>()}));
+        } else {
+            // the home page and the lists need no graphics chip: that has a lot of memory of its own
+            let soft = home && !self.kb && self.over != Over::Typing && self.tabs.iter().all(|t| !t.awake);
+            self.act(json!({"a": "lean", "soft": soft}));
+            if home && !self.away && !soft {
+                // somebody types; a minute later, then
+                self.act(json!({"a": "idle", "n": self.quiet.0, "ms": 60_000}));
+            }
+        }
     }
     fn sleep(&mut self, keep: usize) {
         loop {
@@ -816,7 +1025,8 @@ impl App {
                 let desktop = self.set.desktop;
                 let at = self.tabs.iter().position(|t| t.id == from).map_or(self.tabs.len(), |i| i + 1);
                 let front = self.tab().id == from;
-                self.tabs.insert(at, Tab { id, from, awake: true, url: if web(url) { url.into() } else { String::new() }, desktop, ..Default::default() });
+                let group = self.tabs.iter().find(|t| t.id == from).map_or(0, |t| t.group);
+                self.tabs.insert(at, Tab { id, from, group, awake: true, url: if web(url) { url.into() } else { String::new() }, desktop, ..Default::default() });
                 if front {
                     self.closer();
                     self.pick(at);
@@ -884,7 +1094,7 @@ impl App {
             self.act(json!({"a": "snap", "id": was}));
         }
     }
-    fn shut(&mut self, id: u64) {
+    pub fn shut(&mut self, id: u64) {
         if let Some(i) = self.hidden.iter().position(|h| h.0 == id) {
             self.hidden.remove(i);
             self.act(json!({"a": "close", "id": id}));
@@ -953,15 +1163,35 @@ impl App {
     // ---------------------------------------------------------------- the finger
 
     fn touched(&mut self, k: &str, x: f32, y: f32, t: f64) -> bool {
+        if self.drag.is_some() {
+            return self.dragged(k, x, y);
+        }
         match k {
             "down" => {
-                let hit = self.view().1.into_iter().rev().find(|h| h.0.has(x, y)).map(|h| h.1);
+                let hit = self.view().1.into_iter().rev().find(|h| h.0.has(x, y));
+                self.slide = None;
+                if let Some((r, Act::Slide(which))) = &hit {
+                    let s = Slide { which: *which, at: r.inset(12.0) };
+                    self.slide = Some(s);
+                    self.slides(s, x);
+                }
+                let hit = hit.map(|h| h.1);
                 // what nobody wants goes to the website below
                 let ours = hit.is_some() || self.tab().home || !self.calm();
                 let rolls = std::mem::take(&mut self.speed) != 0.0; // a tap on a moving list only stops it
-                let drags = self.over != Over::None && self.sheet == Sheet::None && y > BAR;
+                let head = if self.over == Over::Typing && self.types_low() { y > self.h - BAR } else { y < BAR };
+                let drags = self.over != Over::None && self.sheet == Sheet::None && !head;
                 self.touch = ours.then_some(Touch { act: hit.unwrap_or(Act::Nothing), x, y, drags, off: rolls, last: (y, t), aside: 0.0 });
                 ours
+            }
+            "move" if self.slide.is_some() => {
+                self.slides(self.slide.unwrap(), x);
+                true
+            }
+            "up" | "cancel" if self.slide.take().is_some() => {
+                self.touch = None;
+                self.set_now();
+                true
             }
             "move" => {
                 let most = self.most.get();
@@ -1032,12 +1262,19 @@ impl App {
     /// The finger rested.
     fn held(&mut self) {
         let Some(p) = self.touch.as_ref().filter(|t| !t.off) else { return };
+        if let (Act::Tab(id), Over::Tabs) = (&p.act, self.over) {
+            // it can be carried now; if it is just let go, its menu comes
+            self.drag = Some(Drag { id: *id, x: p.x, y: p.y, from: (p.x, p.y), moves: false });
+            self.touch = None;
+            return self.act(json!({"a": "buzz"}));
+        }
         let to = match &p.act {
             Act::Site(i) => Sheet::Site(*i),
             Act::Open(u) if self.over == Over::Marks => Sheet::Mark(u.clone()),
             Act::Open(u) => Sheet::Link(u.clone(), String::new()),
             Act::DownGo(d) | Act::DownStop(d) | Act::DownOpen(d) => Sheet::Down(*d),
             Act::KeyMenu(s, u) => Sheet::Key(s.clone(), u.clone()),
+            Act::GroupFold(g) => Sheet::Group(*g),
             Act::Address if !self.tab().home => {
                 self.touch = None;
                 self.act(json!({"a": "buzz"}));
@@ -1058,7 +1295,9 @@ impl App {
         if falls {
             self.news.drop = (self.news.drop + dt / 320.0).min(1.0);
         }
-        self.frame = if falls || self.show < 1.0 || self.rise < 1.0 || self.speed != 0.0 { t } else { 0.0 };
+        let rolls = self.drag_rolls();
+        self.scroll = (self.scroll + rolls * dt).clamp(0.0, self.most.get());
+        self.frame = if rolls != 0.0 || falls || self.show < 1.0 || self.rise < 1.0 || self.speed != 0.0 { t } else { 0.0 };
         if self.touch.is_some() || self.speed == 0.0 {
             return;
         }
@@ -1070,7 +1309,7 @@ impl App {
         }
     }
     /// The list may be able to go less far now.
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         self.view();
         self.scroll = self.scroll.min(self.most.get());
     }
@@ -1092,9 +1331,10 @@ impl App {
                 self.find = None;
                 self.over = Over::Tabs;
                 self.scroll = 0.0;
+                self.arrange();
                 self.view();
                 // the open one is in sight
-                self.scroll = self.card(self.active).map_or(0.0, |r| r.y - BAR - r.h * 0.6).clamp(0.0, self.most.get());
+                self.scroll = crate::look::place(self, self.active).map_or(0.0, |r| r.y - BAR - r.h * 0.6).clamp(0.0, self.most.get());
             }
             Act::Menu => {
                 self.find = None;
@@ -1195,6 +1435,7 @@ impl App {
                 let u = match sheet {
                     Sheet::Link(l, i) => if l.is_empty() { i } else { l },
                     Sheet::Mark(u) => u,
+                    Sheet::Tab(id) => self.tabs.iter().find(|t| t.id == id).map(|t| t.url.clone()).unwrap_or_default(),
                     Sheet::Down(d) => self.downs.iter().find(|x| x.id == d).map(|x| x.url.clone()).unwrap_or_default(),
                     _ => self.tab().url.clone(),
                 };
@@ -1210,7 +1451,9 @@ impl App {
             },
             Act::LinkTab => {
                 if let Sheet::Link(u, _) = sheet {
+                    let group = self.tab().group;
                     self.open_tab(&u);
+                    self.front().group = group; // it stays with the page it comes from
                 }
             }
             Act::LinkPrivate => {
@@ -1262,11 +1505,15 @@ impl App {
                 self.say("Download cancelled", None);
             }
             Act::KeyMenu(s, u) => self.sheet = Sheet::Key(s, u),
-            a @ (Act::NewsGo | Act::NewsLater | Act::NewsRead | Act::NewsLook) => self.news_tap(a),
+            a @ (Act::NewsGo | Act::NewsLater | Act::NewsStop | Act::NewsRead | Act::NewsLook) => self.news_tap(a),
             a @ (Act::Translate | Act::TranslateNo) => self.tr_tap(a),
             a @ (Act::KeyFill(_) | Act::KeyOffer | Act::KeySave | Act::KeyNever | Act::KeyNo | Act::KeyShow(..) | Act::KeyCopy(..) | Act::KeyUser(..) | Act::KeyDrop(..) | Act::KeyAsk(_) | Act::KeyImport(_) | Act::KeyTrash) => self.key_tap(a),
             Act::DownMenu(d) => self.sheet = Sheet::Down(d),
-            Act::DownGo(d) => self.down_go(d),
+            Act::DownGo(d) => {
+                // now, and not only at night
+                self.downs.iter_mut().filter(|x| x.id == d).for_each(|x| x.later = false);
+                self.down_go(d);
+            }
             Act::DownStop(d) => {
                 if let Some(x) = self.downs.iter_mut().find(|x| x.id == d) {
                     (x.how, x.speed) = (How::Waits, 0);
@@ -1292,12 +1539,15 @@ impl App {
                     self.relist();
                 }
             }
-            Act::Save => {
+            Act::Save | Act::SaveLater => {
                 if let Sheet::Save(mut d) = sheet {
                     d.id = self.downs.iter().map(|x| x.id).max().unwrap_or(0) + 1;
                     d.time = now();
                     let id = d.id;
                     self.downs.push(d);
+                    if a == Act::SaveLater {
+                        return self.night_put(id);
+                    }
                     self.down_go(id);
                     self.say("Download started", Some(("Show", Act::Go(Over::Downs))));
                 }
@@ -1324,6 +1574,16 @@ impl App {
                 self.set_now();
                 self.act(json!({"a": "reload", "id": id}));
             }
+            Act::Slide(_) => self.sheet = sheet,
+            a @ (Act::Tint(_) | Act::TintCode(_)) => self.tint_tap(a, sheet),
+            Act::DownLater(d) => self.night_put(d),
+            Act::Memory => self.sheet = Sheet::Memory,
+            Act::Lean => {
+                self.sheet = Sheet::Memory;
+                self.rest();
+            }
+            Act::LinkSave => self.act(json!({"a": "form", "id": "link", "title": "Download from a link", "yes": "Download", "l": [["Link to a file", ""]]})),
+            a @ (Act::TabInto(_) | Act::GroupPut(..) | Act::GroupNew(_) | Act::GroupFold(_) | Act::GroupMenu(_) | Act::GroupTab(_) | Act::GroupName(_) | Act::GroupTint(_) | Act::GroupPaint(..) | Act::GroupApart(_) | Act::GroupClose(_)) => self.group_tap(a),
             Act::Set(s) => self.tap_set(s),
             Act::Choose(s, i) => self.choose(s, i),
             Act::ShowPopup(u, h) => self.sheet = Sheet::Popup(u, h),
@@ -1360,6 +1620,15 @@ impl App {
         if id == "trkey" {
             return self.tr_key(&f(0), &f(1));
         }
+        if let Some(what) = id.strip_prefix("group:") {
+            return self.group_form(what, &f(0));
+        }
+        if let Some(i) = id.strip_prefix("tint:") {
+            return self.tint_form(i, &f(0));
+        }
+        if id == "link" {
+            return self.link_save(&f(0));
+        }
         let url = normalize(&f(1), "x:");
         if !web(&url) {
             return self.say("That is not an address of a website", None);
@@ -1382,6 +1651,19 @@ impl App {
             self.write("bookmarks.json", &self.marks);
             self.relist();
         }
+    }
+    /// A link to a file that was typed in or pasted.
+    fn link_save(&mut self, link: &str) {
+        let u = normalize(link, "x:");
+        if !web(&u) || link.contains(char::is_whitespace) {
+            return self.say("That is not a link", None);
+        }
+        let h = host(&u);
+        if ["youtube.com", "youtu.be"].iter().any(|y| h == *y || h.ends_with(&format!(".{y}"))) {
+            return self.say("YouTube does not allow downloads", None);
+        }
+        self.say("Looking at the link…", None);
+        self.act(json!({"a": "peek", "url": u}));
     }
     fn want_logos(&mut self) {
         if self.private {
@@ -1406,6 +1688,10 @@ impl App {
             Set::KeysImport => return self.key_set(s),
             Set::Desktop => x.desktop = !x.desktop,
             Set::Soft => x.soft = !x.soft,
+            Set::Parts => x.parts = !x.parts,
+            Set::Print => x.print = !x.print,
+            Set::Clean => x.forget = !x.forget,
+            Set::Safe => x.safe = !x.safe,
             Set::WallOff => {
                 x.wall = 0;
                 self.act(json!({"a": "nowall"}));
@@ -1415,12 +1701,13 @@ impl App {
             Set::Updates => x.updates = !x.updates,
             Set::NewsLook => return self.news_tap(Act::NewsLook),
             Set::Tongue | Set::TongueHow | Set::TongueKey => return self.tr_set_tap(s),
+            Set::OwnGround | Set::OwnText | Set::OwnMain => return self.tint_open(App::tint_of(s).unwrap_or(0)),
             Set::About => return self.open_tab("https://github.com/Muhammqd/interust"),
             Set::Forget => {
                 (x.off, x.allowed) = (Vec::new(), Vec::new());
             }
             Set::ClearHistory | Set::ClearAll | Set::KeysClear => return self.sheet = Sheet::Sure(s),
-            Set::Engine | Set::Theme | Set::Accent | Set::Zoom | Set::Limit => return self.sheet = Sheet::Pick(s),
+            Set::Engine | Set::Theme | Set::Accent | Set::Zoom | Set::Limit | Set::Layout | Set::Cookies | Set::Scripts | Set::Folder | Set::NightFrom | Set::NightTo | Set::Ready => return self.sheet = Sheet::Pick(s),
         }
         self.set_now();
         self.relist();
@@ -1430,10 +1717,23 @@ impl App {
         let x = &self.set;
         match s {
             Set::Engine => (ENGINES.iter().map(|e| e.0.into()).collect(), x.engine),
-            Set::Theme => (["Like the phone", "Dark", "Light"].map(String::from).to_vec(), x.theme as usize),
+            Set::Theme => (["Like the phone", "Dark", "Light", "Your own colours"].map(String::from).to_vec(), x.theme as usize),
             Set::Accent => (ACCENTS.iter().map(|a| a.0.into()).collect(), x.accent),
             Set::Zoom => (ZOOMS.iter().map(|z| format!("{z}%")).collect(), ZOOMS.iter().position(|z| *z == x.zoom).unwrap_or(2)),
             Set::Limit => (LIMITS.iter().map(|k| speed(*k)).collect(), LIMITS.iter().position(|k| *k == x.limit).unwrap_or(0)),
+            Set::Layout => (LAYOUTS.map(String::from).to_vec(), x.layout.min(3) as usize),
+            Set::Ready => (PRESETS.iter().map(|p| p.0.into()).collect(), PRESETS.iter().position(|p| [p.1, p.2, p.3] == x.own).unwrap_or(usize::MAX)),
+            Set::Folder => {
+                let mut l = vec!["Downloads".to_string()];
+                if !x.dir.is_empty() {
+                    l.push(x.dir_name.clone());
+                }
+                l.push("Another folder\u{2026}".into());
+                (l, !x.dir.is_empty() as usize)
+            }
+            Set::NightFrom | Set::NightTo => ((0..24).map(crate::night::clock).collect(), if s == Set::NightFrom { x.night.0 } else { x.night.1 } as usize % 24),
+            Set::Cookies => (["Allow all", "Block those of other websites", "Block all"].map(String::from).to_vec(), x.cookies.min(2) as usize),
+            Set::Scripts => (["Block none", "Block those of other websites", "Block all"].map(String::from).to_vec(), x.scripts.min(2) as usize),
             Set::Tongue => (LANGS.iter().map(|l| l.1.into()).collect(), LANGS.iter().position(|l| l.0 == self.tongue()).unwrap_or(0)),
             Set::TongueHow => (["Only when I tap Translate", "Offer it", "Always"].map(String::from).to_vec(), x.translate.min(2) as usize),
             _ => (Vec::new(), 0),
@@ -1443,6 +1743,13 @@ impl App {
         if i >= self.choices(s).0.len() {
             return;
         }
+        if s == Set::Folder {
+            if i > 0 && i + 1 == self.choices(s).0.len() {
+                return self.act(json!({"a": "pickdir"}));
+            } else if i == 0 {
+                (self.set.dir, self.set.dir_name) = Default::default();
+            }
+        }
         let x = &mut self.set;
         match s {
             Set::Engine => x.engine = i,
@@ -1450,11 +1757,23 @@ impl App {
             Set::Accent => x.accent = i,
             Set::Zoom => x.zoom = ZOOMS[i],
             Set::Limit => x.limit = LIMITS[i],
+            Set::Layout => x.layout = i as u8,
+            Set::Cookies => x.cookies = i as u8,
+            Set::Ready => x.own = [PRESETS[i].1, PRESETS[i].2, PRESETS[i].3],
+            Set::NightFrom => x.night.0 = i as u8,
+            Set::NightTo => x.night.1 = i as u8,
+            Set::Scripts => x.scripts = i as u8,
             Set::Tongue => x.tongue = LANGS[i].0.into(),
             Set::TongueHow => x.translate = i as u8,
             _ => {}
         }
         self.set_now();
+        if matches!(s, Set::NightFrom | Set::NightTo) {
+            if !self.night() {
+                self.night_stop();
+            }
+            self.night_go();
+        }
         self.relist();
     }
     fn sure(&mut self, s: Set) {
@@ -1478,18 +1797,33 @@ impl App {
 
     // ---------------------------------------------------------------- downloads
 
-    fn down_go(&mut self, id: u64) {
+    pub fn down_go(&mut self, id: u64) {
         let Some(d) = self.downs.iter_mut().find(|d| d.id == id) else { return };
         (d.how, d.why, d.speed) = (How::Runs, String::new(), 0);
-        self.out.push(json!({"a": "fetch", "id": d.id, "url": d.url, "name": d.name, "type": d.kind, "page": d.page, "file": d.file, "from": d.got, "size": d.size}));
+        // (an update has to lie where the phone's own list of downloads shows it)
+        let dir = if d.url.ends_with("/android-test/Interust.apk") { "" } else { &self.set.dir };
+        if !web(&d.url) {
+            // a page has made it, and only that page can give it
+            self.out.push(json!({"a": "inside", "id": d.id, "tab": d.tab, "url": d.url, "js": crate::guard::take(&d.url, "__SECRET__"), "name": d.name, "type": d.kind, "size": d.size, "dir": dir}));
+            self.write("downloads.json", &self.downs);
+            return self.relist();
+        }
+        self.out.push(json!({"a": "fetch", "dir": dir, "id": d.id, "url": d.url, "name": d.name, "type": d.kind, "page": d.page, "file": d.file, "from": d.got, "size": d.size, "todo": d.todo}));
         self.write("downloads.json", &self.downs);
         self.relist();
     }
     fn down_word(&mut self, v: &Value) {
         let id = v["id"].as_u64().unwrap_or(0);
+        if !self.night() && self.downs.iter().any(|d| d.id == id && d.later && d.how == How::Runs) && v["c"] == "got" {
+            self.night_stop(); // the hours are over
+        }
+        let news = self.news_is(id);
         let Some(d) = self.downs.iter_mut().find(|d| d.id == id) else { return };
         let n = |k: &str| v[k].as_u64();
         (d.got, d.size, d.speed) = (n("got").unwrap_or(d.got), n("size").unwrap_or(d.size), n("speed").unwrap_or(0));
+        if let Ok(l) = Vec::deserialize(&v["todo"]) {
+            d.todo = l;
+        }
         if let Some(f) = v["file"].as_str() {
             d.file = f.into();
         }
@@ -1500,7 +1834,14 @@ impl App {
             Some("saved") => {
                 (d.how, d.size) = (How::Done, d.got);
                 let text = format!("{} is downloaded", d.name);
-                self.say(text, Some(("Open", Act::DownOpen(id))));
+                if !news {
+                    self.say(text, Some(("Open", Act::DownOpen(id))));
+                }
+            }
+            // it is tried again later in the night
+            Some("lost") if d.how == How::Runs && d.later && v["why"] == "No connection" => {
+                d.how = How::Later;
+                self.act(json!({"a": "night", "ms": 900_000}));
             }
             // a paused one says that, too
             Some("lost") if d.how == How::Runs => {
@@ -1511,6 +1852,10 @@ impl App {
             _ => return,
         }
         self.write("downloads.json", &self.downs);
+        if v["why"] != "No connection" {
+            self.night_go(); // the next one that waits
+        }
+        self.relist();
     }
 
     // ---------------------------------------------------------------- lists
@@ -1561,7 +1906,7 @@ impl App {
             Over::Downs => {
                 l.extend(self.downs.iter().rev().filter(|d| words.is_empty() || fits(&d.name, &d.page)).map(|d| Line::Down(d.id)));
                 if l.is_empty() {
-                    l.push(Line::Empty(if words.is_empty() { "Files you download will be listed here." } else { "Nothing found" }));
+                    l.push(Line::Empty(if words.is_empty() { "Files you download will be listed here. Tap + to load one from a link." } else { "Nothing found" }));
                 }
             }
             Over::Keys => {
@@ -1593,11 +1938,16 @@ impl App {
                     l.extend(s.iter().map(|s| Line::Set(*s)));
                 };
                 put("General", &[Set::Engine, Set::Suggest, Set::KeysOpen, Set::Default]);
-                put("Look", if self.set.wall > 0 { &[Set::Theme, Set::Accent, Set::Wall, Set::Soft, Set::WallOff] } else { &[Set::Theme, Set::Accent, Set::Wall] });
-                put("Ads and privacy", if self.set.off.is_empty() && self.set.allowed.is_empty() { &[Set::Ads, Set::Trackers, Set::Popups, Set::ClearHistory, Set::ClearAll] } else { &[Set::Ads, Set::Trackers, Set::Popups, Set::Forget, Set::ClearHistory, Set::ClearAll] });
+                put("Layout", &[Set::Layout]);
+                let mut look = vec![Set::Theme];
+                look.extend(if self.set.theme == 3 { vec![Set::Ready, Set::OwnGround, Set::OwnText, Set::OwnMain] } else { vec![Set::Accent] });
+                look.extend(if self.set.wall > 0 { vec![Set::Wall, Set::Soft, Set::WallOff] } else { vec![Set::Wall] });
+                put("Look", &look);
+                put("Ads", if self.set.off.is_empty() && self.set.allowed.is_empty() { &[Set::Ads, Set::Trackers, Set::Popups] } else { &[Set::Ads, Set::Trackers, Set::Popups, Set::Forget] });
+                put("Privacy", &[Set::Cookies, Set::Clean, Set::Print, Set::Scripts, Set::Safe, Set::ClearHistory, Set::ClearAll]);
                 put("Websites", &[Set::Zoom, Set::Desktop]);
                 put("Translation", &[Set::Tongue, Set::TongueHow, Set::TongueKey]);
-                put("Downloads", &[Set::Limit]);
+                put("Downloads", &[Set::Folder, Set::Parts, Set::Limit, Set::NightFrom, Set::NightTo]);
                 put("Interust", if can { &[Set::Updates, Set::NewsLook, Set::About] } else { &[Set::About] });
             }
             _ => {}
@@ -1605,9 +1955,11 @@ impl App {
         let mut y = 0.0;
         self.lines = l
             .into_iter()
+            .map(|x| if x == Line::Set(Set::Layout) { Line::Layout } else { x })
             .map(|x| {
                 let h = match x {
                     Line::Head(_) => 42.0,
+                    Line::Layout => 158.0,
                     Line::Set(_) => 72.0,
                     Line::Never(_) => 52.0,
                     Line::Down(_) => 74.0,
@@ -1633,12 +1985,62 @@ impl App {
     pub fn view(&self) -> (Pen, Vec<(R, Act)>) {
         crate::look::view(self)
     }
-    fn card(&self, i: usize) -> Option<R> {
-        crate::look::card(self, i)
+    /// The layout that holds now. A phone on its side is not high: there one bar has to do.
+    pub fn layout(&self) -> u8 {
+        match self.set.layout {
+            2 if self.h < 420.0 => 1,
+            3 if self.h < 420.0 => 0,
+            l => l.min(3),
+        }
+    }
+    /// How much of the window the bars take from a website, above and below.
+    pub fn edges(&self) -> (f32, f32) {
+        if self.find.is_some() {
+            return (BAR, 0.0); // it is typed there
+        }
+        let top = if matches!(self.layout(), 0 | 3) { BAR } else { 0.0 };
+        // while something is typed on a website, the room above the keyboard belongs to the website
+        let low = match self.layout() {
+            _ if self.kb && self.over == Over::None => 0.0,
+            0 => 0.0,
+            1 => FLOAT,
+            2 => LOW + LOW_BAR,
+            _ => LOW,
+        };
+        (top, low)
+    }
+    /// The address is typed where the address bar is.
+    pub fn types_low(&self) -> bool {
+        matches!(self.layout(), 1 | 2)
+    }
+    /// The colours of the edges of the phone, with the clock and with Android's own buttons: they go on with what
+    /// lies beside them.
+    fn rims(&self) -> [crate::pen::Rgb; 2] {
+        let t = self.theme();
+        match self.over {
+            Over::Typing if self.types_low() => [t.bg, t.panel],
+            Over::None if self.find.is_some() => [t.panel, t.bg],
+            Over::None if self.tab().home => [t.bg, t.bg],
+            Over::None => [if self.edges().0 > 0.0 { t.panel } else { t.bg }, if self.layout() > 1 { t.panel } else { t.bg }],
+            _ => [t.panel, t.bg],
+        }
+    }
+    /// What lies at the lower edge lies above the bars.
+    pub fn low(&self) -> f32 {
+        if self.over != Over::None {
+            0.0
+        } else {
+            self.edges().1
+        }
     }
     fn field(&self) -> Option<(R, &'static str, &str)> {
         crate::look::field(self)
     }
+}
+
+/// A colour as Android writes it.
+fn android(c: crate::pen::Rgb) -> i32 {
+    0xff00_0000u32 as i32 | (c.0 as i32) << 16 | (c.1 as i32) << 8 | c.2 as i32
 }
 
 pub fn day_name(d: i64, today: i64) -> String {

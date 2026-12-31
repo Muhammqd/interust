@@ -1,3 +1,46 @@
+0.7.0
+- Much less memory: the home page, the settings and the tab screen no longer use the graphics chip. Only websites do.
+- New: choose the folder for downloads.
+- New: Download later. Big files wait for the hours that you choose, like at night.
+- New: your own colours, with seven ready-made ones.
+- New: files that a website makes itself, like a report or a picture, can be downloaded now.
+
+0.6.4
+- New: drag tabs. Hold a tab, then move it onto a group to put it in, onto another tab to make a new group, or to another place.
+- Drop it at the bottom of the screen to take it out of its group.
+
+0.6.3
+- Fixed: holding a tab now opens its menu, so that you can put it into a group. Holding bookmarks, downloads and the icons on the home page works, too.
+- New: a button for groups at the top of the tab screen.
+
+0.6.2
+- Less memory: a minute after you go to the home page, the pages behind it go to sleep. Your tabs stay.
+- When you leave Interust from the home page, it gives all its memory back after a minute and comes back with your tabs.
+- New: tap the memory line in the menu to see what the memory is used for, and to free it.
+
+0.6.1
+- Updates no longer need Chrome. Interust downloads the new version itself and shows how far it is.
+- When it is downloaded, tap Install, then tap the file.
+
+0.6.0
+- New: tab groups. Hold a tab to put it into a group with its own name and colour. Tap a group to fold it up.
+- New: large files are loaded in up to 4 parts at once, which is often faster. Pause and the speed limit still work.
+- New: more privacy settings. Cookies, scripts, fingerprinting, dangerous websites, and forgetting cookies when Interust is closed.
+- New: download a file by its link. Tap + in Downloads.
+
+0.5.2
+- Interust no longer needs the right to install apps. Google Play Protect blocked it because of that.
+- Update now opens the new version in your other browser, like Chrome. Tap Open there when it is downloaded.
+
+0.5.1
+- The search bar is now always there, on the home page, too, at the place that your layout gives it.
+- Compact is new: a round button on each side and the search bar between them. With Compact and Bottom you also type at the lower edge.
+- Fixed: Interust now looks for a new version each time you open it.
+
+0.5.0
+- New: choose where the bars are, in Settings under Layout. Classic, Compact, Bottom or Top.
+- With Compact and Bottom the address is at the lower edge, where your thumb reaches it.
+
 0.4.0
 - New: Interust tells you when there is a new version. Tap Update, or Later.
 - New: translate pages, from the menu. Interust also offers it when a page is in another language.

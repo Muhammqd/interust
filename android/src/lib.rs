@@ -4,10 +4,14 @@
 #![cfg_attr(test, allow(dead_code))]
 
 mod app;
+mod groups;
+mod guard;
 mod keys;
 mod look;
 mod news;
+mod night;
 mod pen;
+mod tint;
 mod tongue;
 // the same files that Interust for Windows is made of
 #[path = "../../src/blocklist.rs"]
@@ -73,6 +77,10 @@ fn event(raw: &[u8]) -> Vec<u8> {
             let app = app.get_or_insert_with(|| App::new(v["dir"].as_str().unwrap_or("").into(), v["private"] == true));
             app.windows_gone();
         }
+        if v["c"] == "boot" {
+            // no window: Android has woken us for the downloads that wait
+            app.get_or_insert_with(|| App::new(v["dir"].as_str().unwrap_or("").into(), false)).asleep(&v);
+        }
         app.as_mut().map(|a| a.event(&v)).unwrap_or_default()
     }));
     said.unwrap_or_else(|_| json!({"failed": true})).to_string().into_bytes()
@@ -133,6 +141,23 @@ pub extern "system" fn Java_io_github_muhammqd_interust_Core_hand<'a>(env: JNIEn
     let r = hand(&raw);
     passwords::wipe(&mut raw);
     env.byte_array_from_slice(&r).unwrap_or_default()
+}
+/// Memory that was freed lies around for the next use; this gives it back to Android at once.
+#[no_mangle]
+pub extern "system" fn Java_io_github_muhammqd_interust_Core_purge<'a>(_: JNIEnv<'a>, _: JClass<'a>) {
+    #[cfg(target_os = "android")]
+    {
+        extern "C" {
+            fn mallopt(what: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // M_PURGE_ALL (since Android 14), else M_PURGE (since 9); older ones answer 0 and do nothing
+        // SAFETY: a function of Android's C library since Android 8, with two numbers and no memory of ours.
+        unsafe {
+            if mallopt(-104, 0) == 0 {
+                mallopt(-101, 0);
+            }
+        }
+    }
 }
 /// May this page not load that address?
 #[no_mangle]

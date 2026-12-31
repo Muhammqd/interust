@@ -1,6 +1,7 @@
 # Opened by publish.bat. The first time it also makes the project page and the secret key.
 # With -Page (update-page.bat) only README.md and its pictures are sent: no new version, nothing is built.
-# With -Android (publish-android.bat) GitHub builds the Android app from the branch "android"; "main" stays as it is.
+# With -Android (publish-android.bat) GitHub builds the Android app from the branch "android"; "main" stays as it is,
+# except for the text and the pictures of the project page.
 param([switch]$Page, [switch]$Android)
 $ErrorActionPreference = 'Continue'   # the programs below write ordinary messages to the error stream
 $name = 'interust'
@@ -53,7 +54,8 @@ if ($Page) {
   Write-Host 'The program stays as it is. Nobody gets an update from this.'
 } elseif ($Android) {
   Write-Host "GitHub will build the Android app $v from this folder, at https://github.com/$repo"
-  Write-Host 'Everybody can see the code there and download the app. The Windows version stays as it is.'
+  Write-Host 'Everybody can see the code there and download the app. The text of the project page is renewed, too.'
+  Write-Host 'The Windows version stays as it is.'
 } else {
   Write-Host "Interust $v will be put on https://github.com/$repo"
   Write-Host 'Everybody can see the code there and download the setup.'
@@ -64,12 +66,13 @@ if (-not (Ask 'Go on?')) { Stop-Here 'Nothing was published.' }
 $seen = (gh repo view $repo --json visibility --jq .visibility 2>&1 | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) {
   if ($seen -notmatch 'Could not resolve') { Stop-Here "GitHub could not be reached. $seen" }
-  gh repo create $repo --public --description 'A fast web browser for Windows that uses little memory'
+  gh repo create $repo --public --description 'A web browser for Windows and Android that stays light on memory, written in Rust'
   if ($LASTEXITCODE -ne 0) { Stop-Here 'The project page could not be made.' }
 } elseif ($seen -ne 'PUBLIC') { Stop-Here "https://github.com/$repo is private, so nobody could download updates. Make it public in its Settings first." }
 
 if ($Android -and $seen -ne 'PUBLIC') { Stop-Here 'There is no project page yet. Open publish.bat first.' }
-if ($Page) {
+# ---- the text and the pictures of the project page
+function Update-Page {
   if ($seen -ne 'PUBLIC') { Stop-Here 'There is no project page yet. Open publish.bat first.' }
   $work = Join-Path ([IO.Path]::GetTempPath()) ('interust-' + [Guid]::NewGuid().ToString('N'))
   $cred = @('-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', '-c', 'core.autocrlf=false', '-c', 'core.longpaths=true')
@@ -89,8 +92,11 @@ if ($Page) {
     if ($LASTEXITCODE -ne 0) { Stop-Here 'The files could not be sent to GitHub.' }
   } else { Write-Host 'The page was already like this.' }
   # the short text, the link and the words at the right of the page
-  gh repo edit $repo --description 'A web browser for Windows that stays light on memory, written in Rust' --homepage "https://github.com/$repo/releases/latest" --add-topic 'browser,web-browser,windows,rust,webview2,adblock,download-manager' | Out-Null
+  gh repo edit $repo --description 'A web browser for Windows and Android that stays light on memory, written in Rust' --homepage "https://github.com/$repo/releases/latest" --add-topic 'browser,web-browser,windows,android,rust,webview2,adblock,download-manager' | Out-Null
   if ($LASTEXITCODE -ne 0) { Write-Host 'The page is changed, but not the short text at its right.' -ForegroundColor Yellow }
+}
+if ($Page) {
+  Update-Page
   Write-Host ''
   Write-Host 'The page is changed.' -ForegroundColor Green
   Write-Host "Look at it here: https://github.com/$repo"
@@ -119,6 +125,8 @@ if ($secrets -notcontains 'INTERUST_KEY') {
   $hex | gh secret set INTERUST_KEY --repo $repo
   if ($LASTEXITCODE -ne 0) { Stop-Here 'The key could not be given to GitHub.' }
 }
+
+if ($Android) { Update-Page }
 
 # ---- sending the files: only the ones named here ever leave this folder
 $work = Join-Path ([IO.Path]::GetTempPath()) ('interust-' + [Guid]::NewGuid().ToString('N'))

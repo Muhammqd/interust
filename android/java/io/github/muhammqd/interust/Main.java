@@ -11,6 +11,8 @@ import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.net.Uri;
@@ -61,6 +63,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URISyntaxException;
@@ -83,7 +86,7 @@ import java.util.regex.Pattern;
  * The window: websites at the bottom, Paper with all that Interust paints above them, and the box to type in.
  * It decides nothing. What happens goes to the Rust part, and what that answers is done here.
  */
-public class Main extends Activity implements Paper.Finger, Fetch.Word {
+public class Main extends Activity implements Paper.Finger {
     private final Handler later = new Handler(Looper.getMainLooper());
     private final Map<Long, WebView> pages = new HashMap<>();
     /** where the pages of sleeping tabs were */
@@ -98,7 +101,7 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
         }
     };
     private Shelf shelf;
-    private String js = "", pw = "", agent;
+    private String js = "", pw = "";
     /** the file that passwords came from */
     private Uri doc;
     /** a password that lies in the clipboard */
@@ -125,6 +128,7 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
     protected void onCreate(Bundle old) {
         super.onCreate(null);
         open = this;
+        app = getApplicationContext();
         if (!secret()) Secret.cleanIfOver(this);
         shelf = new Shelf(getFilesDir());
         dp = getResources().getDisplayMetrics().density;
@@ -149,9 +153,11 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
                 });
             }
         });
+        if (!secret()) unpack(old != null && !engine);
         JSONObject v = put(put(put(say("start"), "dir", getFilesDir().getPath()), "private", secret()), "dark", dark(getResources().getConfiguration()));
         put(put(v, "zone", TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000), "logos", new JSONArray(shelf.hosts()));
         put(v, "lang", java.util.Locale.getDefault().getLanguage());
+        put(v, "fresh", old == null); // else Android had only put it aside
         try {
             put(v, "version", getPackageManager().getPackageInfo(getPackageName(), 0).versionName);
         } catch (android.content.pm.PackageManager.NameNotFoundException e) {
@@ -203,7 +209,14 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
     }
 
     private void size() {
-        if (paper.getWidth() > 0) tell(put(put(say("size"), "w", paper.getWidth() / dp), "h", paper.getHeight() / dp));
+        if (paper.getWidth() > 0) tell(put(put(put(say("size"), "w", paper.getWidth() / dp), "h", paper.getHeight() / dp), "kb", typing()));
+    }
+
+    /** Is the keyboard there? What it covers counts as a part of the edge that is not always there. */
+    @SuppressWarnings("deprecation")
+    private boolean typing() {
+        android.view.WindowInsets i = root.getRootWindowInsets();
+        return i != null && i.getSystemWindowInsetBottom() - i.getStableInsetBottom() > 100 * dp;
     }
 
     private static FrameLayout.LayoutParams fill() {
@@ -282,15 +295,29 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
         try {
             if (!r.has("web")) return; // it failed; all stays as it is
             if (r.has("set")) settings(r.optJSONObject("set"));
+            rim(r.optJSONArray("rim"));
             place(r.optJSONObject("edit"));
             JSONArray acts = r.optJSONArray("acts");
             for (int i = 0; acts != null && i < acts.length(); i++) act(acts.optJSONObject(i));
-            show(r.optLong("web"), Math.round((float) r.optDouble("top", 0) * dp));
+            front = r.optLong("web");
+            top = Math.round((float) r.optDouble("top", 0) * dp);
+            low = Math.round((float) r.optDouble("low", 0) * dp);
+            show(front, top, low);
+            paper.moves(r.optBoolean("frame"));
             if (r.optBoolean("frame") && !gliding) glide();
             paper.invalidate();
         } finally {
             busy = false;
         }
+    }
+
+    private int above, below;
+
+    /** The colours behind the clock and behind Android's own buttons. */
+    private void rim(JSONArray c) {
+        if (c == null) return;
+        if (above != c.optInt(0)) getWindow().setStatusBarColor(above = c.optInt(0));
+        if (below != c.optInt(1)) getWindow().setNavigationBarColor(below = c.optInt(1));
     }
 
     /** One more step of a list that rolls by itself. */
@@ -308,12 +335,98 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
     @Override
     public boolean touch(String kind, float x, float y, long time) {
         JSONObject r = raw(put(put(put(put(say("touch"), "k", kind), "x", x), "y", y), "t", time));
-        later.removeCallbacks(rests);
-        if (r.optBoolean("hold")) later.postDelayed(rests, 430);
-        else if (kind.equals("move") && r.optBoolean("take")) later.postDelayed(rests, 430); // (it knows whether the finger still rests)
+        // A finger is never quite still: it rests as long as it stays near the place where it came down.
+        if (kind.equals("down") || !r.optBoolean("hold")) later.removeCallbacks(rests);
+        if (kind.equals("down") && r.optBoolean("hold")) later.postDelayed(rests, 430);
         carryOut(r);
         next();
         return r.optBoolean("take");
+    }
+
+    private long front;
+    private int top, low;
+
+    // ------------------------------------------------------------ with and without the graphics chip
+
+    /**
+     * A window that draws with the graphics chip takes about 80 MB on a large phone, whatever is in it: some buffers of
+     * the size of the screen, and the driver. Websites need that, the home page and the lists do not. A window asks for
+     * it when it is added, and only then; so it is taken away and added again, with a cover in front meanwhile.
+     */
+    private boolean chip, swaps;
+    /** pages that wait for it */
+    private final ArrayDeque<JSONObject> opens = new ArrayDeque<>();
+
+    private static final int CHIP = WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+
+    private void swap(final boolean on) {
+        if (swaps || on == chip) return;
+        swaps = true;
+        final Runnable go = new Runnable() {
+            @Override
+            public void run() {
+                if (!swaps) return;
+                later.removeCallbacks(this);
+                rebuild(on);
+            }
+        };
+        cover = new View(this) {
+            @Override
+            protected void onDraw(android.graphics.Canvas c) {
+                super.onDraw(c);
+                later.postDelayed(go, 34); // now it is on the screen
+            }
+        };
+        cover.setBackgroundColor(ground);
+        cover.setWillNotDraw(false);
+        try {
+            WindowManager.LayoutParams l = new WindowManager.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.TYPE_APPLICATION,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, android.graphics.PixelFormat.OPAQUE);
+            getWindowManager().addView(cover, l);
+        } catch (RuntimeException e) {
+            cover = null; // it goes without
+        }
+        later.postDelayed(go, cover == null ? 0 : 300);
+    }
+
+    private View cover;
+    private int ground;
+
+    private void rebuild(boolean on) {
+        swaps = false;
+        View d = getWindow().getDecorView();
+        if (!isFinishing() && !isDestroyed() && d.isAttachedToWindow() && (on || pages.isEmpty())) {
+            chip = on;
+            if (on) getWindow().addFlags(CHIP);
+            else getWindow().clearFlags(CHIP);
+            getWindow().setWindowAnimations(0); // nobody has to see it
+            try {
+                getWindowManager().removeViewImmediate(d);
+                getWindowManager().addView(d, getWindow().getAttributes());
+            } catch (RuntimeException e) {
+                recreate(); // all is kept in the Rust part
+                return;
+            }
+            paper.requestFocus();
+        }
+        while (!opens.isEmpty()) act(opens.poll());
+        show(front, top, low);
+        later.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                uncover();
+            }
+        }, 90);
+    }
+
+    private void uncover() {
+        if (cover == null) return;
+        try {
+            getWindowManager().removeViewImmediate(cover);
+        } catch (RuntimeException e) {
+            // it is gone
+        }
+        cover = null;
     }
 
     private void act(JSONObject a) {
@@ -322,6 +435,16 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
         WebView p = pages.get(id);
         switch (a.optString("a")) {
             case "open": {
+                if (!chip) {
+                    View d = getWindow().peekDecorView();
+                    if (d != null && d.isAttachedToWindow()) {
+                        opens.add(a);
+                        swap(true);
+                        break;
+                    }
+                    chip = true; // the window is not there yet
+                    getWindow().addFlags(CHIP);
+                }
                 if (p == null) p = make(id);
                 desktop(p, a.optBoolean("desktop"));
                 Bundle was = asleep.remove(id);
@@ -334,12 +457,14 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
             case "reload": if (p != null) p.reload(); break;
             case "stop": if (p != null) p.stopLoading(); break;
             case "sleep": {
+                forgetOpen(id);
                 Bundle b = new Bundle();
                 if (p != null && p.saveState(b) != null) asleep.put(id, b);
                 drop(id);
                 break;
             }
             case "close":
+                forgetOpen(id);
                 asleep.remove(id);
                 shelf.drop(id);
                 drop(id);
@@ -374,14 +499,19 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
             case "logo": logo(a.optString("host"), url); break;
             case "icon": icon(a.optString("host"), strings(a.optJSONArray("urls"))); break;
             case "logos": shelf.keepOnly(strings(a.optJSONArray("keep"))); break;
-            case "wipe": wipe(); break;
+            case "wipe": wipe(a.optBoolean("say")); break;
+            case "peek": peek(url); break;
             case "run":
                 // a password goes only to the website that it belongs to
                 if (p != null && p.getUrl() != null && (!a.has("at") || (p.getUrl() + "/").startsWith(a.optString("at") + "/"))) p.evaluateJavascript(a.optString("js"), null);
                 break;
             case "news": new Renew(this, url, a.optLong("wait")).start(); break;
-            case "update": new Renew(this, url, a.optString("sha"), a.optLong("size")).start(); break;
-            case "updateclean": Renew.file(this).delete(); break;
+            case "check": check(a.optString("file"), a.optLong("size"), a.optString("sha")); break;
+            case "install": install(a.optString("file"), a.optString("name"), url); break;
+            case "updateclean": // (what older versions have downloaded themselves)
+                new File(getCacheDir(), "update.apk").delete();
+                new File(getCacheDir(), "update.apk.part").delete();
+                break;
             case "tongue": tongue(a); break;
             case "owner": owner(); break;
             case "guard":
@@ -412,6 +542,12 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
                 break;
             }
             case "mem": memory(pages.get(id)); break;
+            case "idle": idle(a.optLong("n"), a.optLong("ms")); break;
+            case "lean": lean(a.optBoolean("soft")); break;
+            case "night": Night.plan(app, a.optLong("ms")); break;
+            case "pickdir": ask(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 6); break;
+            case "inside": inside(a); break;
+            case "exit": exit(a.optJSONArray("ids")); break;
             case "copy":
                 ((ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("", url));
                 break;
@@ -424,6 +560,10 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
             case "leave": moveTaskToBack(true); break;
             default: break;
         }
+    }
+
+    private void forgetOpen(long id) {
+        for (java.util.Iterator<JSONObject> i = opens.iterator(); i.hasNext(); ) if (i.next().optLong("id") == id) i.remove();
     }
 
     private void write(String t) {
@@ -466,10 +606,11 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
     }
 
     /** The page of this tab is in front, or none (0). */
-    private void show(long id, int top) {
+    private void show(long id, int top, int low) {
         FrameLayout.LayoutParams l = (FrameLayout.LayoutParams) web.getLayoutParams();
-        if (l.topMargin != top) {
+        if (l.topMargin != top || l.bottomMargin != low) {
             l.topMargin = top;
+            l.bottomMargin = low;
             web.setLayoutParams(l);
         }
         for (Map.Entry<Long, WebView> e : pages.entrySet()) {
@@ -486,6 +627,106 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
         }
     }
 
+    /** Counts down a quiet time; as long as something plays, nothing is quiet. */
+    private void idle(final long n, final long ms) {
+        later.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (((android.media.AudioManager) getSystemService(Context.AUDIO_SERVICE)).isMusicActive()) later.postDelayed(this, ms);
+                else tell(put(say("idle"), "n", n));
+            }
+        }, ms);
+    }
+
+    /** What can be given back without ending the program. */
+    private void lean(final boolean soft) {
+        later.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                // (the pages are gone by now) the web engine hears it like a warning of Android
+                getApplication().onTrimMemory(TRIM_MEMORY_RUNNING_CRITICAL);
+                Runtime.getRuntime().gc();
+                Core.purge();
+                if (soft && chip && pages.isEmpty() && opens.isEmpty() && !stopped && film == null) {
+                    swap(false);
+                    // (Android gives the memory of the chip back some seconds after nobody uses it)
+                    later.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            memory(pages.get(shown));
+                        }
+                    }, 12000);
+                }
+                later.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        memory(pages.get(shown));
+                    }
+                }, 700);
+            }
+        }, 300);
+    }
+
+    /** Has a page started the web engine? Its memory comes back only when the program ends. */
+    private static boolean engine;
+    private boolean stopped, asks;
+
+    private File bed() {
+        return new File(getFilesDir(), "asleep");
+    }
+
+    /** Nobody sees it, nothing runs: it ends, and starts anew with all its tabs when it is opened again. */
+    private void exit(JSONArray ids) {
+        if (!engine || !stopped || asks || !pages.isEmpty() || !Fetch.ALL.isEmpty() || secret()) {
+            lean(false);
+            return;
+        }
+        bed().mkdirs();
+        for (int i = 0; ids != null && i < ids.length(); i++) {
+            // where one can go back to in this tab; in a new start they are counted from 1 on
+            Bundle b = asleep.get(ids.optLong(i));
+            if (b == null) continue;
+            try (java.io.DataOutputStream o = new java.io.DataOutputStream(new java.io.BufferedOutputStream(new java.io.FileOutputStream(new File(bed(), String.valueOf(i + 1)))))) {
+                for (String k : b.keySet()) {
+                    byte[] v = b.getByteArray(k);
+                    if (v == null) continue;
+                    o.writeUTF(k);
+                    o.writeInt(v.length);
+                    o.write(v);
+                }
+            } catch (IOException | RuntimeException e) {
+                // then that tab opens its last page only
+            }
+        }
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    /** What `exit` has kept, if Interust goes on now. It is used once. */
+    private void unpack(boolean on) {
+        File[] l = bed().listFiles();
+        if (l == null) return;
+        for (File f : l) {
+            if (on) {
+                Bundle b = new Bundle();
+                try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(new java.io.FileInputStream(f)))) {
+                    while (true) {
+                        String k = in.readUTF();
+                        byte[] v = new byte[Math.min(in.readInt(), 8 << 20)];
+                        in.readFully(v);
+                        b.putByteArray(k, v);
+                    }
+                } catch (java.io.EOFException e) {
+                    // that was all
+                    asleep.put(Long.parseLong(f.getName()), b);
+                } catch (IOException | RuntimeException e) {
+                    // then that tab opens its last page only
+                }
+            }
+            f.delete();
+        }
+        bed().delete();
+    }
+
     private void memory(WebView p) {
         final int stopped = p == null ? 0 : ((Page) p.getTag()).stopped.get();
         final ActivityManager.MemoryInfo phone = new ActivityManager.MemoryInfo();
@@ -497,6 +738,17 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
                 Debug.getMemoryInfo(m);
                 final JSONObject v = put(put(say("mem"), "own", m.getTotalPss() / 1024), "free", phone.availMem >> 20);
                 put(v, "stopped", stopped);
+                String[][] of = {{"Web engine and data", "native-heap", "private-other"}, {"Drawing", "graphics"}, {"Programs", "code"}, {"Java", "java-heap", "stack"}, {"Shared with other apps", "system"}};
+                JSONArray l = new JSONArray();
+                for (String[] o : of) {
+                    long kb = 0;
+                    for (int i = 1; i < o.length; i++) {
+                        String s = m.getMemoryStat("summary." + o[i]);
+                        if (s != null && s.matches("[0-9]+")) kb += Long.parseLong(s);
+                    }
+                    l.put(new JSONArray().put(o[0]).put((kb + 512) / 1024));
+                }
+                put(v, "of", l);
                 later.post(new Runnable() {
                     @Override
                     public void run() {
@@ -549,9 +801,8 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
     private void settings(JSONObject s) {
         light = s.optBoolean("light");
         setTheme(light ? R.style.Light : R.style.Window); // websites ask for it
-        root.setBackgroundColor(s.optInt("bg"));
-        getWindow().setStatusBarColor(s.optInt("panel"));
-        getWindow().setNavigationBarColor(s.optInt("bg"));
+        ground = s.optInt("bg");
+        root.setBackgroundColor(ground);
         root.setSystemUiVisibility(bars());
         edit.setTextColor(s.optInt("text"));
         edit.setHintTextColor(s.optInt("muted"));
@@ -561,7 +812,29 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
         pw = s.optString("pw");
         off = new HashSet<>(strings(s.optJSONArray("off")));
         zoom = s.optInt("zoom", 100);
-        for (WebView w : pages.values()) w.getSettings().setTextZoom(zoom);
+        Fetch.fast = s.optBoolean("parts", true);
+        cookies = s.optInt("cookies", 1);
+        safe = s.optBoolean("safe", true);
+        boolean other = !early.equals(s.optString("early"));
+        early = s.optString("early");
+        for (WebView w : pages.values()) {
+            w.getSettings().setTextZoom(zoom);
+            guard(w);
+            if (other) ((Page) w.getTag()).early(w);
+        }
+    }
+
+    /** What websites may do: 0 all cookies, 1 only their own, 2 none; and does Google warn about dangerous ones? */
+    private int cookies = 1;
+    private boolean safe = true;
+    /** runs in each page before anything of the page does */
+    private String early = "";
+
+    private void guard(WebView w) {
+        // (not before there is a page: it would start the web engine)
+        CookieManager.getInstance().setAcceptCookie(cookies < 2);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w, cookies == 0);
+        w.getSettings().setSafeBrowsingEnabled(safe);
     }
 
     /** Says to websites that this is a computer, or not. */
@@ -585,11 +858,11 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
             e.setSingleLine(true);
             e.setHint(f.optJSONArray(i).optString(0));
             e.setText(f.optJSONArray(i).optString(1));
-            if (i == 1) e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+            if (i == 1 || a.has("yes")) e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
             l.addView(e, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             boxes.add(e);
         }
-        new AlertDialog.Builder(this).setTitle(a.optString("title")).setView(l).setNegativeButton("Cancel", null).setPositiveButton("Save", new DialogInterface.OnClickListener() {
+        new AlertDialog.Builder(this).setTitle(a.optString("title")).setView(l).setNegativeButton("Cancel", null).setPositiveButton(a.optString("yes", "Save"), new DialogInterface.OnClickListener() {
             @Override
             public void onClick(DialogInterface d, int n) {
                 JSONArray v = new JSONArray();
@@ -670,6 +943,87 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
     void news(String what, String k, Object v) {
         JSONObject o = put(say("news"), "k", what);
         tellLater(k.isEmpty() ? o : put(o, k, v));
+    }
+
+    /** Is the new version of Interust there as GitHub has made it? */
+    private void check(final String file, final long size, final String sha) {
+        new Thread() {
+            @Override
+            public void run() {
+                boolean ok = false;
+                try (InputStream in = file.startsWith("content:") ? getContentResolver().openInputStream(Uri.parse(file)) : new java.io.FileInputStream(file)) {
+                    java.security.MessageDigest d = java.security.MessageDigest.getInstance("SHA-256");
+                    byte[] b = new byte[65536];
+                    long all = 0;
+                    for (int n; (n = in.read(b)) > 0; all += n) d.update(b, 0, n);
+                    StringBuilder h = new StringBuilder();
+                    for (byte x : d.digest()) h.append(String.format("%02x", x));
+                    ok = all > 0 && (size == 0 || size == all) && (sha.isEmpty() || sha.equalsIgnoreCase(h.toString()));
+                } catch (IOException | java.security.GeneralSecurityException | RuntimeException e) {
+                    // it is gone
+                }
+                news("checked", "ok", ok);
+            }
+        }.start();
+    }
+
+    /**
+     * Opens the folder with a downloaded app, so that the user can tap it. Interust may not install it itself: Google
+     * blocks browsers that ask for that right, unless they come from the Play Store.
+     */
+    private void install(String file, String name, String url) {
+        if (!file.startsWith("content:")) {
+            // (Android 8 and 9: other apps cannot see it there)
+            if (url.isEmpty()) toast("It is in the folder of Interust: " + name);
+            else elsewhere(url);
+            return;
+        }
+        if (file.contains("/tree/")) {
+            toast("Open your files app and tap \u201c" + name + "\u201d in the folder that you have chosen.");
+            return;
+        }
+        Intent[] ways = {
+            new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS),
+            new Intent("samsung.myfiles.intent.action.LAUNCH_MY_FILES").putExtra("samsung.myfiles.intent.extra.START_PATH", "/storage/emulated/0/Download"),
+        };
+        for (Intent i : ways) {
+            try {
+                startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                toast("Tap \u201c" + name + "\u201d to install it.");
+                return;
+            } catch (ActivityNotFoundException | SecurityException e) {
+                // the next one
+            }
+        }
+        toast("Open your files app, then Downloads, and tap \u201c" + name + "\u201d.");
+    }
+
+    /** For Android 8 and 9: the new version is downloaded by another browser. */
+    private void elsewhere(String url) {
+        PackageManager m = getPackageManager();
+        Intent web = new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com/")).addCategory(Intent.CATEGORY_BROWSABLE);
+        String[] known = {"com.android.chrome", "com.sec.android.app.sbrowser", "org.mozilla.firefox", "com.microsoft.emmx", "com.brave.browser", "com.opera.browser"};
+        ResolveInfo best = null;
+        int rank = 99;
+        for (ResolveInfo i : m.queryIntentActivities(web, PackageManager.MATCH_ALL)) {
+            String p = i.activityInfo.packageName;
+            if (p.equals(getPackageName())) continue;
+            int r = java.util.Arrays.asList(known).indexOf(p);
+            if (r < 0) r = known.length;
+            if (r < rank) {
+                rank = r;
+                best = i;
+            }
+        }
+        try {
+            if (best == null) throw new ActivityNotFoundException();
+            String name = String.valueOf(best.loadLabel(m));
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE).setPackage(best.activityInfo.packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            toast(name + " downloads the new version. Tap Open there when it is done.");
+        } catch (RuntimeException e) {
+            ((ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("", url));
+            toast("The link is copied. Open it in another browser.");
+        }
     }
 
     /** Texts for Microsoft Translator, with the user's own key. */
@@ -791,8 +1145,22 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
         toast(ok ? "The file is deleted." : "Please delete it in the app for your files.");
     }
 
-    private void wipe() {
-        CookieManager.getInstance().removeAllCookies(null);
+    /** Cookies and all that websites have stored. `say`: the pages wait for it. */
+    private void wipe(boolean say) {
+        final Runnable washed = !say ? null : new Runnable() {
+            @Override
+            public void run() {
+                later.removeCallbacks(this);
+                if (!isDestroyed()) tell(say("washed"));
+            }
+        };
+        if (say) later.postDelayed(washed, 3000); // (should the answer never come)
+        CookieManager.getInstance().removeAllCookies(!say ? null : new ValueCallback<Boolean>() {
+            @Override
+            public void onReceiveValue(Boolean any) {
+                later.post(washed);
+            }
+        });
         CookieManager.getInstance().flush();
         WebStorage.getInstance().deleteAllData();
         WebView w = pages.isEmpty() ? new WebView(this) : pages.values().iterator().next();
@@ -805,6 +1173,7 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
     private void ask(Intent i, int what) {
         try {
             startActivityForResult(i, what);
+            asks = what > 1;
         } catch (ActivityNotFoundException e) {
             toast("There is no app for this on your phone.");
         }
@@ -825,12 +1194,47 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
         tell(put(put(v, "size", Math.max(0, size)), "page", page));
     }
 
+    /** A link that the user has pasted: is there a file, and what is it called? */
+    private void peek(final String url) {
+        final String who = agent != null ? agent : WebSettings.getDefaultUserAgent(this);
+        new Thread() {
+            @Override
+            public void run() {
+                String disposition = null, type = "", at = url;
+                long size = 0;
+                boolean there = false;
+                try {
+                    java.net.HttpURLConnection c = Fetch.open(url, "", who, 0, Long.MAX_VALUE);
+                    there = c.getResponseCode() == 200;
+                    disposition = c.getHeaderField("Content-Disposition");
+                    if (c.getContentType() != null) type = c.getContentType().split(";")[0].trim();
+                    size = Math.max(0, c.getContentLengthLong());
+                    at = c.getURL().toString();
+                    c.disconnect();
+                } catch (IOException | RuntimeException e) {
+                    // there is nothing
+                }
+                final boolean page = there && type.equals("text/html") && disposition == null, file = there && !page;
+                final String d = disposition, t = type, last = at;
+                final long n = size;
+                later.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isDestroyed()) return;
+                        // (its name is where it really lies, but only the first address stays good for long)
+                        if (file) offer(url, d != null ? d : "inline; filename*=UTF-8''" + Uri.encode(URLUtil.guessFileName(last, null, t)), t, n, url);
+                        else tell(put(put(say("nofile"), "url", url), "page", page));
+                    }
+                });
+            }
+        }.start();
+    }
+
     private void fetch(JSONObject a) {
         if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 2); // it goes on without, too
         }
-        String who = agent != null ? agent : WebSettings.getDefaultUserAgent(this);
-        new Fetch(getApplicationContext(), this, a.optLong("id"), a.optString("url"), a.optString("name"), a.optString("type"), a.optString("page"), a.optString("file"), a.optLong("from"), a.optLong("size"), who).start();
+        fetch(app, a);
         try {
             startService(new Intent(this, secret() ? Keep.Secret.class : Keep.class));
         } catch (RuntimeException e) {
@@ -838,17 +1242,26 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
         }
     }
 
-    /** What a download says, from its own thread. */
-    @Override
-    public void say(String what, long id, Object... more) {
-        final JSONObject v = about(what, id);
-        for (int i = 0; i + 1 < more.length; i += 2) put(v, (String) more[i], more[i + 1]);
-        WORDS.post(new Runnable() {
-            @Override
-            public void run() {
-                hear(v);
-            }
-        });
+    private static String agent;
+    private static Context app;
+    /** Says what the downloads say, whether there is a window or not. */
+    private static final Fetch.Word SAY = new Fetch.Word() {
+        @Override
+        public void say(String what, long id, Object... more) {
+            final JSONObject v = about(what, id);
+            for (int i = 0; i + 1 < more.length; i += 2) put(v, (String) more[i], more[i + 1]);
+            WORDS.post(new Runnable() {
+                @Override
+                public void run() {
+                    hear(v);
+                }
+            });
+        }
+    };
+
+    private static void fetch(Context c, JSONObject a) {
+        String who = agent != null ? agent : WebSettings.getDefaultUserAgent(c);
+        new Fetch(c, SAY, a.optLong("id"), a.optString("url"), a.optString("name"), a.optString("type"), a.optString("page"), a.optString("file"), a.optLong("from"), a.optLong("size"), who, a.optJSONArray("todo"), a.optString("dir")).start();
     }
 
     /** Lives longer than the window, so that no word of a download gets lost. */
@@ -857,15 +1270,134 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
 
     private static void hear(JSONObject v) {
         if (open != null) open.tell(v);
-        else raw(v); // the window is closed, the Rust part still keeps the list
+        else bare(raw(v)); // the window is closed, the Rust part still keeps the list
+    }
+
+    /** What can be done without a window. */
+    private static void bare(JSONObject r) {
+        JSONArray l = r.optJSONArray("acts");
+        for (int i = 0; l != null && i < l.length(); i++) {
+            JSONObject a = l.optJSONObject(i);
+            switch (a.optString("a")) {
+                case "fetch": fetch(app, a); break;
+                case "hold": Fetch.hold(a.optLong("id")); break;
+                case "trash": Fetch.cancel(app, a.optLong("id"), a.optString("file")); break;
+                case "night": Night.plan(app, a.optLong("ms")); break;
+                default: break;
+            }
+        }
+    }
+
+    /** The hours for "Download later" begin, or Android wants an end of it. */
+    static void night(Context c, String what) {
+        app = c;
+        if (open != null) {
+            open.tell(say(what));
+            return;
+        }
+        raw(put(put(say("boot"), "dir", c.getFilesDir().getPath()), "zone", TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000));
+        bare(raw(say(what)));
+        if (Fetch.ALL.isEmpty()) return;
+        try {
+            c.startService(new Intent(c, Keep.class));
+        } catch (RuntimeException e) {
+            // from here Android does not always allow it
+        }
+    }
+
+    // ------------------------------------------------------------ files that a page has made itself
+
+    /** the ones that are being handed over: the word that belongs to each */
+    private final Map<String, Fetch> taken = new HashMap<>();
+    /** data: addresses can be very long; the Rust part gets a short one for them */
+    private final Map<String, String> data = new HashMap<>();
+    private int number;
+
+    private void made(final long tab, final WebView w, String url, final String type, final long size) {
+        final String page = w.getUrl() == null ? "" : w.getUrl();
+        String at = url;
+        long n = size;
+        if (url.regionMatches(true, 0, "data:", 0, 5)) {
+            data.clear();
+            data.put(at = "data:#" + ++number, url);
+            n = 0;
+        }
+        final String own = at;
+        final long all = n;
+        w.evaluateJavascript("(function(u){var b=window.__interustBlob&&window.__interustBlob(u);return b?{n:String(b.n),s:b.s}:null})(" + JSONObject.quote(url) + ")", new ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String s) {
+                JSONObject b = null;
+                try {
+                    b = new JSONObject(String.valueOf(s));
+                } catch (JSONException e) {
+                    // it is not known there
+                }
+                String name = b == null ? "" : b.optString("n");
+                String kind = type == null ? "" : type.split(";")[0].trim();
+                if (name.isEmpty()) {
+                    String end = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(kind);
+                    name = "download" + (end == null ? "" : "." + end);
+                }
+                JSONObject v = put(put(put(say("offer"), "url", own), "name", name), "type", kind);
+                tell(put(put(put(v, "size", Math.max(0, b != null && b.optLong("s") > 0 ? b.optLong("s") : all)), "page", page), "tab", tab));
+            }
+        });
+    }
+
+    private void inside(JSONObject a) {
+        String url = a.optString("url");
+        WebView w = pages.get(a.optLong("tab"));
+        Fetch f = new Fetch(app, SAY, a.optLong("id"), "", a.optString("name"), a.optString("type"), "", "", 0, a.optLong("size"), "", null, a.optString("dir"));
+        String whole = data.remove(url);
+        if (whole == null && (w == null || !url.startsWith("blob:"))) {
+            f.fail("Open the page again, and download it there");
+            return;
+        }
+        if (f.begin() != null) return;
+        if (whole != null) {
+            try {
+                int i = whole.indexOf(',');
+                byte[] b = whole.substring(0, i).toLowerCase(java.util.Locale.ROOT).endsWith(";base64") ? android.util.Base64.decode(Uri.decode(whole.substring(i + 1)), android.util.Base64.DEFAULT) : Uri.decode(whole.substring(i + 1)).getBytes(StandardCharsets.UTF_8);
+                if (f.put(b)) f.end(b.length);
+            } catch (RuntimeException e) {
+                f.fail("This file is damaged");
+            }
+            return;
+        }
+        String word = Long.toHexString(new java.security.SecureRandom().nextLong());
+        taken.put(word, f);
+        w.evaluateJavascript(a.optString("js").replace("__SECRET__", word), null);
+    }
+
+    /** A piece of such a file. False: no more of it. */
+    private boolean piece(String m) {
+        int i = m.indexOf(':'), k = m.indexOf(':', i + 1);
+        Fetch f = i < 0 ? null : taken.get(m.substring(0, i));
+        if (f == null) return false;
+        String what = m.substring(i + 1, k < 0 ? m.length() : k);
+        boolean on = false;
+        try {
+            if (what.equals("part")) on = f.put(android.util.Base64.decode(m.substring(k + 1), android.util.Base64.DEFAULT));
+            else if (what.equals("end")) f.end(Long.parseLong(m.substring(k + 1)));
+            else f.fail("The page did not hand it over");
+        } catch (RuntimeException e) {
+            f.fail("The page did not hand it over");
+        }
+        if (!on) taken.remove(m.substring(0, i));
+        return on;
     }
 
     private void openFile(String file, String type, String name) {
+        String end = name.substring(name.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT);
+        if (end.equals("apk") || type.equals("application/vnd.android.package-archive")) {
+            install(file, name, "");
+            return;
+        }
         if (!file.startsWith("content:")) {
             toast("It is in the folder of Interust: " + name);
             return;
         }
-        String end = name.substring(name.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT);
         String kind = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(end);
         if (kind == null) kind = type.isEmpty() ? "*/*" : type;
         ask(new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(file), kind).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), 0);
@@ -893,7 +1425,12 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setTextZoom(zoom);
         if (agent == null) agent = s.getUserAgentString();
+        engine = true;
+        // a page that nobody sees is the first that Android may take away
+        w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true);
+        guard(w);
         Page page = new Page(id);
+        page.early(w);
         w.setTag(page);
         w.setWebViewClient(page);
         w.setFindListener(new WebView.FindListener() {
@@ -906,6 +1443,11 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
         w.setDownloadListener(new DownloadListener() {
             @Override
             public void onDownloadStart(String url, String agent, String disposition, String type, long size) {
+                boolean own = url.startsWith("blob:") || url.regionMatches(true, 0, "data:", 0, 5);
+                if (own) {
+                    made(id, w, url, type, size);
+                    return;
+                }
                 if (hidden.containsKey(id)) tell(about("close", id)); // the window was only for the file
                 offer(url, disposition, type, size, w.getUrl() == null ? url : w.getUrl());
             }
@@ -966,9 +1508,16 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
         /** where it is; the threads that load read it */
         private volatile String at = "";
         final AtomicInteger stopped = new AtomicInteger();
+        private java.lang.reflect.InvocationHandler first;
 
         Page(long id) {
             this.id = id;
+        }
+
+        /** From the next page on this runs before all scripts of the page. */
+        void early(WebView w) {
+            Early.remove(first);
+            first = early.isEmpty() ? null : Early.add(w, early);
         }
 
         @Override
@@ -995,6 +1544,8 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
 
         private void run(WebView w) {
             String h = w.getUrl() == null ? null : Uri.parse(w.getUrl()).getHost();
+            // (an old web engine: as early as it can be)
+            if (first == null && !early.isEmpty() && h != null) w.evaluateJavascript(early, null);
             if (!js.isEmpty() && h != null && !off.contains(h.toLowerCase(java.util.Locale.ROOT))) w.evaluateJavascript(js, null);
             if (!pw.isEmpty() && h != null) w.evaluateJavascript(pw, null);
         }
@@ -1110,6 +1661,10 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
         /** The parts of page.js about passwords and translating speak this way; it is no question to the user. */
         @Override
         public boolean onJsPrompt(WebView w, String from, String what, String word, JsPromptResult r) {
+            if ("interust:file".equals(what)) {
+                r.confirm(word != null && piece(word) ? "" : "stop");
+                return true;
+            }
             boolean tr = "interust:tr".equals(what);
             if (!tr && !"interust:pw".equals(what)) return false;
             r.confirm("");
@@ -1197,7 +1752,17 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
 
     @Override
     protected void onActivityResult(int what, int result, Intent data) {
+        asks = false;
         if (what == 3 && result == RESULT_OK && data != null && data.getData() != null) wall(data.getData());
+        if (what == 6 && result == RESULT_OK && data != null && data.getData() != null) {
+            Uri u = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                tell(put(put(say("dir"), "uri", u.toString()), "name", DocumentsContract.getTreeDocumentId(u)));
+            } catch (RuntimeException e) {
+                toast("This folder cannot be used.");
+            }
+        }
         if (what == 4) tell(put(say("owner"), "ok", result == RESULT_OK));
         if (what == 5 && result == RESULT_OK && data != null && data.getData() != null) keys(data.getData());
         if (what != 1 || wantsFiles == null) return;
@@ -1209,6 +1774,18 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
     public void onBackPressed() {
         if (film != null) unfilm();
         else tell(say("back"));
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        stopped = false;
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        stopped = true;
     }
 
     @Override
@@ -1237,6 +1814,8 @@ public class Main extends Activity implements Paper.Finger, Fetch.Word {
 
     @Override
     protected void onDestroy() {
+        uncover();
+        for (Fetch f : new ArrayList<>(taken.values())) f.fail("The page was closed");
         for (WebView w : pages.values()) {
             web.removeView(w);
             w.destroy();

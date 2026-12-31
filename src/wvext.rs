@@ -143,8 +143,8 @@ mod imp {
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::{
         take_pwstr, BytesReceivedChangedEventHandler, ContainsFullScreenElementChangedEventHandler, ContextMenuRequestedEventHandler,
-        CustomItemSelectedEventHandler, DownloadStartingEventHandler, GetCookiesCompletedHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
-        StateChangedEventHandler, WebMessageReceivedEventHandler,
+        CustomItemSelectedEventHandler, DownloadStartingEventHandler, GetCookiesCompletedHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+        StateChangedEventHandler, WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler,
     };
     use windows::core::{Interface, Result, HSTRING, PWSTR};
     use windows::Win32::Foundation::BOOL;
@@ -200,6 +200,83 @@ mod imp {
             Ok(())
         }));
         let _ = unsafe { wv.controller().CoreWebView2().and_then(|c| c.add_SourceChanged(&h, &mut EventRegistrationToken::default())) };
+    }
+
+    // ---- windows that a page asks for
+
+    /// A page asked for a new window and waits. A tab can take the place of that window (`join`): then the two
+    /// pages know each other, as in any browser. Signing in with Google or Apple needs that: their window hands
+    /// the result to the page that opened it. Dropped without a tab, no window opens.
+    pub struct Ask {
+        args: ICoreWebView2NewWindowRequestedEventArgs,
+        hold: ICoreWebView2Deferral,
+        from: ICoreWebView2,
+    }
+    thread_local! {
+        static ASKS: RefCell<Vec<(u64, Ask)>> = const { RefCell::new(Vec::new()) };
+        static ASKED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    impl Ask {
+        /// The new page must be made in the same environment as the one that asks.
+        pub fn environment(&self) -> Option<ICoreWebView2Environment> {
+            unsafe { self.from.cast::<ICoreWebView2_2>().and_then(|c| c.Environment()).ok() }
+        }
+        /// Did the page ask for a window of a certain size? No plain link does that.
+        pub fn sized(&self) -> bool {
+            unsafe { self.args.WindowFeatures() }.is_ok_and(|w| flag(|b| unsafe { w.HasSize(b) }))
+        }
+        /// `wv`, which has not been anywhere yet, becomes the window. The engine opens the address in it.
+        pub fn join(&self, wv: &WebView) -> bool {
+            unsafe { wv.controller().CoreWebView2().and_then(|c| self.args.SetNewWindow(&c)) }.is_ok()
+        }
+    }
+    impl Drop for Ask {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.args.SetHandled(true);
+                let _ = self.hold.Complete();
+            }
+        }
+    }
+
+    /// `f` hears of every window that the page asks for: its address, and the number for `ask` (0: there is
+    /// none). `no`: this one will not open in any case, and the page need not wait.
+    pub fn on_new_window(wv: &WebView, no: impl Fn(&str) -> bool + 'static, f: impl Fn(String, u64) + 'static) {
+        let h = NewWindowRequestedEventHandler::create(Box::new(move |core, args| {
+            let Some(args) = args else { return Ok(()) };
+            // whatever goes wrong here: never a window of the engine's own
+            unsafe { args.SetHandled(true)? };
+            let url = text(|p| unsafe { args.Uri(p) });
+            let mut n = 0;
+            if let (false, Some(from)) = (no(&url), core) {
+                if let Ok(hold) = unsafe { args.GetDeferral() } {
+                    n = ASKED.get() + 1;
+                    ASKED.set(n);
+                    ASKS.with(|a| a.borrow_mut().push((n, Ask { args, hold, from })));
+                }
+            }
+            f(url, n);
+            Ok(())
+        }));
+        let _ = unsafe { wv.controller().CoreWebView2().and_then(|c| c.add_NewWindowRequested(&h, &mut EventRegistrationToken::default())) };
+    }
+    /// What waits under this number.
+    pub fn ask(n: u64) -> Option<Ask> {
+        ASKS.with(|a| {
+            let mut a = a.borrow_mut();
+            let i = a.iter().position(|x| x.0 == n)?;
+            Some(a.swap_remove(i).1)
+        })
+    }
+
+    /// The page called `window.close()`, and the engine finds that it may.
+    pub fn on_close(wv: &WebView, f: impl Fn() + 'static) {
+        let h = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+            f();
+            Ok(())
+        }));
+        let _ = unsafe { wv.controller().CoreWebView2().and_then(|c| c.add_WindowCloseRequested(&h, &mut EventRegistrationToken::default())) };
     }
 
     pub fn on_fullscreen(wv: &WebView, f: impl Fn(bool) + 'static) {
@@ -633,6 +710,20 @@ mod imp {
     use wry::WebView;
     pub fn on_message(_: &WebView, _: impl Fn(&str, &str) + 'static) {}
     pub fn on_source(_: &WebView, _: impl Fn(String) + 'static) {}
+    pub struct Ask;
+    impl Ask {
+        pub fn sized(&self) -> bool {
+            false
+        }
+        pub fn join(&self, _: &WebView) -> bool {
+            false
+        }
+    }
+    pub fn on_new_window(_: &WebView, _: impl Fn(&str) -> bool + 'static, _: impl Fn(String, u64) + 'static) {}
+    pub fn ask(_: u64) -> Option<Ask> {
+        None
+    }
+    pub fn on_close(_: &WebView, _: impl Fn() + 'static) {}
     pub fn on_fullscreen(_: &WebView, _: impl Fn(bool) + 'static) {}
     pub fn go(_: &WebView, _: &str) {}
     pub fn can_back(_: &WebView) -> bool {

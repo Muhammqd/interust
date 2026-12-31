@@ -524,3 +524,77 @@ His report: Interust-Setup.exe (9.6 MB) from GitHub was complete in the folder, 
 - The Dwm calls for round corners only work since Windows 11; on Windows 10 it has square corners and an edge of its own. Not tested here: real Windows 11 look, over a real WebView2 page (the suggestions list, the same kind of window, works there).
 - Not in it yet: "Make a backup" for the phone.
 - Tests: v1.py, v2.py.
+- The first build of Android 0.4.0 failed at GitHub: the tests run there with INTERUST_REPO set. Before sending a zip, run the steps of android.yml with the same env (`INTERUST_REPO=Muhammqd/interust cargo test --locked`).
+
+## Interust for Android 0.5.0 and the project page
+- He dropped the transfer from the PC and the moving wallpaper ("forget about these two") and asked for a choice of layouts like Safari's on the iPhone, and for Android on the GitHub page.
+- **Layouts** (`Set::Layout`, 0 Classic = as before, 1 Compact, 2 Bottom, 3 Top): `App::edges()` says how much room the bars take above and below a website, `App::low()` how high strips and notes have to lie, `look.rs bar()` paints them. On its side a phone has one bar only. While the keyboard is there (`kb` in "size", from the window insets) the lower bars are away. Find on page is always at the top.
+- **Releases**: android.yml deletes the release android-test and makes it new each time, so it is at the top of the list, no longer a "prerelease", and never "latest" (Windows takes its updates from latest; publish.yml says --latest). The address stays the same: app, README and older versions use it. It also adds a link to the release page of the newest Windows version.
+- **README** has both downloads. publish-android.bat now also renews the project page on "main" (Update-Page in publish.ps1), like update-page.bat.
+- Tests: `try.sh Bars`; the release steps with a pretend `gh` in /tmp/ps/g.
+
+## Interust for Android 0.5.1
+- What he found in 0.5.0 on his phone (a Samsung with Android's three buttons): updating worked, but the banner came only after "Look for a new version", because it looked at most every 6 hours. Now: each time it is opened, after 15 minutes while it is in use (coming back, a page loaded), and up to 4 times more if there is no internet yet. "Later" is still 24 hours.
+- He wants a search bar **on the home page, too, in every layout** (as on the PC, where the address box is always there). The one in the middle stays.
+- Compact = round button, bar with the number of tabs in it, round button (`glass`), on a ground in the colour of Android's own bar. The bars take their room from the website and never lie on it, because many websites have buttons at their lower edge.
+- With Compact and Bottom the address is typed at the lower edge (`types_low`), the suggestions lie right above it.
+- `rims()`: the colours behind the clock and Android's buttons change with what lies beside them.
+- `Shelf.seen`: logos that are nearly black (GitHub) get a light ground.
+
+## Interust for Android 0.5.2
+- On his phone Google Play Protect stopped the update to 0.5.1: "Harmful app blocked". Cause, as others found by testing (Gr33ndev/OpenAmpere pull 611 and more): an app from outside the Play Store with REQUEST_INSTALL_PACKAGES (or UPDATE_PACKAGES_WITHOUT_USER_ACTION) is blocked. **Never ask for these again**; the unit test `the_app_may_not_install_apps` watches it. PackageInstaller, the receiver and the own download of updates are gone.
+- Update now: `Main.elsewhere` gives the link to another browser (Chrome, Samsung Internet, ...), which downloads it; the user taps Open there. Back in Interust it says how to finish. Downloaded .apk files are opened from the phone's app for files, not by Interust.
+- android.json still has size and sha256, because 0.4.0 to 0.5.1 need them.
+- If it is still blocked: appeal at https://support.google.com/googleplay/android-developer/contact/protectappeals (he has to send it himself). In 2027 Google wants every developer to register: free for up to 50 devices, otherwise 25 dollars and an ID.
+
+## Interust for Android 0.6.0
+- He chose from a list: faster downloads, the privacy settings of the PC version, tab groups. (Not wanted: volume boost, YouTube quality limit, sorted downloads.) He also asked for a YouTube downloader by link; that was declined (against YouTube's rules, breaks often, would put the app at risk), and a download from a link to a normal file is there instead: + in Downloads, `Act::LinkSave`, act `peek`, event `nofile`.
+- **Downloads in parts** (Fetch.java): the first connection is the same as always. If the file is over 5 MB, the server says it can send ranges, and there is no limit below 4 MB/s, up to 3 helpers join; each takes half of the largest missing piece (`Gap`), at least 2 MB. All writing goes under the lock `gaps`. A helper that is refused, or gets another ETag or size, ends all helpers of this download; the first connection takes over what is left. What is missing is kept as `todo` in downloads.json ([[from, to], ...]; empty: just all from `got` on).
+- **Privacy**: `cookies` 1 is what Android did before (none of other websites). `src/guard.js` + the fingerprint part of page.js run in every frame before the page's own scripts, through `Early.java`: it speaks to the web engine like Google's androidx.webkit does (addDocumentStartJavaScript), but without that library. A web engine without it gets the script at the start of the page, only in the main frame. Exempt: Google, YouTube, Cloudflare's and hCaptcha's checks, and websites where blocking is off (also for frames inside them).
+- "Forget cookies when closed": `onCreate` without a saved state means that the user closed it (`fresh`). Then the cookies go first and pages open after `washed` (or after 3 seconds). CookieManager is not touched before there is a page, because it starts the web engine.
+- **Tab groups** (groups.rs): `App.tabs` always lies in the order in which it is shown: first those without a group (`arrange`, after each event). tabs.json got `groups` and `of`; older files can still be read.
+- Tests: 70 unit tests; Load (server with ranges, refusals, cuts, another file), Six (all of this on the stand-in), and guard.js in a real Chromium. Not tested here: a real phone.
+
+## Interust for Android 0.6.1
+- He did not want Chrome in the update ("Why would i need chrome??"; its download had also stopped with "failed"). Update now loads Interust.apk with Interust's own downloads (`news_load`), as "Interust <version>.apk" in the Downloads folder, with the progress in the banner; then the size and SHA-256 from android.json are checked (`Main.check`); then the banner offers Install.
+- Install opens the phone's Downloads folder (`Main.install`: VIEW_DOWNLOADS, else Samsung's My Files) and the user taps the file. The installer cannot be opened by Interust: Android refuses that to apps that do not ask for REQUEST_INSTALL_PACKAGES, and with that right Play Protect blocks Interust (see 0.5.2).
+- Downloaded but not installed: found again at the next start. Installed: the first start of the new version deletes the file.
+- Android 8 and 9: other apps cannot see the folder of Interust, so there the link still goes to another browser (`elsewhere`).
+
+## Interust for Android 0.6.2
+- His phone showed 177 MB on the home page. That number is the PSS of Interust's own process (`Debug.MemoryInfo`), websites not included. The web engine runs partly in there; Google's documentation says its caches and libraries stay until the process ends, also after `destroy()`. Not measured here (no real Android): how much each part takes. For that the line in the menu can be tapped now (`Sheet::Memory`), it shows the parts as Android counts them.
+- `calms`/`rest`: a minute after the home page is in front all pages sleep (5 minutes in another app: all but the one in front). `Main.idle` waits as long as music plays. Then `lean`: the engine gets a memory warning (Application.onTrimMemory), gc, `Core.purge` (mallopt).
+- In the background with the home page in front and no download: `Main.exit` ends the process. The back lists of sleeping tabs go to files/asleep and are read once at the next start (only if Android restores the window). tabs.json has `home` now: the page behind the home page is kept.
+- Pages are not opened while Interust is in the background (`away`), and hidden ones may be taken by Android first (setRendererPriorityPolicy).
+- Drawing: screens come up without a layer of the size of the screen; `pen.pale` needs a box.
+- A tab that was opened only for a download goes back to the home page.
+- Test: Lean (run it a second time with AGAIN=1: the new start).
+
+## Interust for Android 0.6.3
+- Holding (tabs, groups, bookmarks, downloads, icons of the home page) did not work on his phone: `Main.touch` started the timer anew with each movement, and a real finger always moves a little. Now it runs from the moment the finger comes down until Rust says that it went away (`hold` in the answer to each touch).
+- The stand-in had hidden it: `Try.hold` held the finger perfectly still, and its clock did not add up short waits. Both are corrected; with the old timer Six fails now.
+- The tab screen has a button for groups at the top, for the tab that is in front.
+
+## Interust for Android 0.6.4
+- He wanted to drag tabs into groups. A tab that is held is carried (`Drag`, groups.rs): `aim` says what lies under it (a group, a place beside a tab, a tab for a new group, the strip at the lower edge: out), `drop_tab` does it, `drag_rolls` rolls the list at its edges. Held and let go without moving: the menu of the tab, as before.
+
+## Interust for Android 0.7.0
+- **Memory of drawing.** His phone right after the start: 101 MB, 81 of them "Drawing" (summary.graphics). Measured with Skia itself (`INTERUST_DRAW=dir cargo test screens_to_measure` writes the display lists; painted with skia-python on EGL, all GL allocations counted): what we paint needs about 5 MB. The rest are the buffers of an accelerated window and the driver. So the window has no hardware acceleration (manifest: `hardwareAccelerated="false"`) until a page opens.
+- `Main.swap/rebuild`: Android reads FLAG_HARDWARE_ACCELERATED only in WindowManager.addView (AOSP: ViewRootImpl.enableHardwareAcceleration). `recreate()` does NOT help: it keeps the window (preserveWindow). So the decor view is taken out and added again, with a plain cover window in front for a moment. If a page is the first thing to show, the flag is set before the window exists. If adding fails: `recreate()`. Pages that wait for it are in `opens`.
+- Back without the chip: `rest()` a minute after the home page is in front, `lean {soft}`. HWUI destroys its context 10 seconds after the last accelerated window (AOSP: CacheManager, contextTimeout). While a website is open the chip is needed; that memory stays.
+- Without the chip the soft light of the home page is slow (about 14 ms of 23 here), so while something moves Paper uses a picture of it (`moves`, op 6).
+- NOT measured on a real phone yet: how much it is now, and whether the change of the window can be seen. If it flickers: the times in `swap` (34, 300) and `rebuild` (90).
+- **Folder**: ACTION_OPEN_DOCUMENT_TREE, `set.dir`; Fetch creates "name.part" there and renames it at the end. Updates always go to Downloads.
+- **Download later** (night.rs, Night.java): How::Later, hours in `set.night`. JobScheduler without a network condition (that would need another permission); three at once; Android ends a job after some minutes: `nightstop`, a minute later again. Event "boot" makes the App without a window, `Main.bare` does the acts then. A restart of the phone forgets the job until Interust is opened.
+- **Own colours** (tint.rs, `Theme::own`): three colours like on Windows, theme 3. Text that could not be read is replaced.
+- **Files a page makes itself** (file.js, take.js, `Main.made/inside/piece`, `Fetch.begin/put/end`): blob: and data:. file.js always runs before the page (not on YouTube): it remembers the files and their names, since pages throw them away after the tap. They come through window.prompt in pieces, with a word that belongs to one file.
+- Tests: 81 unit tests; More, Dark (no window), blob.js in a real Chromium.
+
+## Interust for Windows 0.29.1
+- Signing in to Reddit with Google ended in a white page (accounts.google.com/gsi/transform). Every window that a page asked for was refused in the engine, and its address opened in a tab of its own. Such a page has no `window.opener`, so it could neither give its result back nor close itself.
+- Now the tab takes the place of the window (`wvext::Ask`, NewWindowRequested with a deferral, `SetNewWindow`). WebView2 demands: the same environment object and profile as the page that asks, never navigated before, handlers and settings first. So `make_webview(.., ask)` makes the page without an address, joins it near the end, and the engine opens the address when the Ask is dropped. If joining fails, the address is opened as before.
+- `vendor/wry` is wry 0.47.2 with two changes marked "(Interust)": `with_environment` (newer wry has it, too), and `window.close()` no longer destroys the container window.
+- popups.rs decides as before. Listed ads are refused at once (`popups::never`), without a deferral. A window of unknown origin waits 250 ms; then the page gets none and there are 250 ms more, because the page may stand still while its window is pending.
+- `window.close()`: `page_over` closes the tab only if a page opened it, and goes back to that page. `Tab.tied`: the two pages need each other, so neither is put to sleep (at most 30 minutes after the last use).
+- Not in it: windows that are opened empty (about:blank) and get their address later are still refused, as before. "Open" in the note about a blocked popup opens it without the connection.
+- Tests: g1.py (stand-in engine), gsi.js (the steps of Google's sign-in in a real Chromium with page.js, and the old way for comparison). NOT tested: a real WebView2 and a real Google account.
