@@ -19,7 +19,7 @@ pub struct Theme {
     /// what is written on `acc`
     pub ink: Rgb,
 }
-fn mix(a: Rgb, b: Rgb, part: f32) -> Rgb {
+pub fn mix(a: Rgb, b: Rgb, part: f32) -> Rgb {
     let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * part).round() as u8;
     (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
 }
@@ -143,6 +143,18 @@ pub enum Side {
 #[derive(Default)]
 pub struct Pen(Vec<u8>);
 impl Pen {
+    /// What was painted before, once more.
+    pub fn again(&mut self, list: &[u8]) {
+        self.0.extend_from_slice(list);
+    }
+    /// All that follows up to `free` is paler, each thing by itself. (No picture is needed for that in between.)
+    pub fn faint(&mut self, a: f32) {
+        self.op(14, &[a]);
+    }
+    /// All that follows up to `free` is larger or smaller, seen from this point.
+    pub fn grow(&mut self, by: f32, x: f32, y: f32) {
+        self.op(13, &[by, x, y]);
+    }
     pub fn done(self) -> Vec<u8> {
         self.0
     }
@@ -223,10 +235,6 @@ impl Pen {
     pub fn image(&mut self, name: &str, r: R, corner: f32, a: f32) {
         self.op(11, &[r.x, r.y, r.w, r.h, corner, a]);
         self.say(name);
-    }
-    /// All that follows in `r` is paler, until `free`. (It needs a picture of that size in between, so not too often.)
-    pub fn pale(&mut self, a: f32, r: R) {
-        self.op(10, &[a, r.x, r.y, r.w, r.h]);
     }
     /// All that follows is painted a bit away from its place, until `free`.
     pub fn shift(&mut self, x: f32, y: f32) {

@@ -8,11 +8,13 @@ mod groups;
 mod guard;
 mod keys;
 mod look;
+mod motion;
 mod news;
 mod night;
 mod pen;
 mod tint;
 mod tongue;
+mod usual;
 // the same files that Interust for Windows is made of
 #[path = "../../src/blocklist.rs"]
 mod blocklist;

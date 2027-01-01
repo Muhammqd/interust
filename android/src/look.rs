@@ -5,8 +5,9 @@ use crate::groups::{Aim, COLORS, STRIP};
 use crate::guess;
 use crate::icons::*;
 use crate::keys::site_name;
+use crate::motion::ease;
 use crate::news::{self, Step};
-use crate::pen::{code, rgb, Pen, Rgb, Side, Theme, ACCENTS, PRESETS, R, RED};
+use crate::pen::{code, mix, rgb, Pen, Rgb, Side, Theme, ACCENTS, PRESETS, R, RED};
 use crate::tint;
 use crate::shared::host_of;
 use crate::values::speed;
@@ -56,10 +57,6 @@ fn title(t: &crate::app::Tab) -> String {
 }
 fn letter(name: &str) -> String {
     name.chars().find(|c| c.is_alphanumeric()).map_or("•".into(), |c| c.to_uppercase().collect())
-}
-/// Quick at first, then calm.
-fn ease(x: f32) -> f32 {
-    1.0 - (1.0 - x).powi(3)
 }
 pub fn size(b: u64) -> String {
     match b as f64 {
@@ -126,10 +123,87 @@ enum Beside {
 }
 
 pub fn view(a: &App) -> (Pen, Hits) {
+    let (screen, sheet, hits) = parts(a);
+    (whole(a, &screen, &sheet), hits)
+}
+/// The same for Android. What was painted is kept: when a screen or a sheet goes, it is still seen for a moment.
+pub fn paint(a: &App) -> Vec<u8> {
+    a.motion.knobs.borrow_mut().clear();
+    let (screen, sheet, _) = parts(a);
+    let all = whole(a, &screen, &sheet).done();
+    *a.motion.last.borrow_mut() = (screen, sheet);
+    all
+}
+/// Puts the screen and the sheet together, with all that is just coming or going.
+fn whole(a: &App, screen: &[u8], sheet: &[u8]) -> Pen {
+    let (m, mut p) = (&a.motion, Pen::default());
+    let all = R::new(0.0, 0.0, a.w, a.h);
+    let (x, y) = (a.w / 2.0, a.h * 0.42);
+    let e = ease(m.show);
+    if e < 1.0 {
+        p.again(&m.under);
+        // it comes out of what was there
+        p.faint(e);
+        p.grow(0.965 + 0.035 * e, x, y);
+        p.again(screen);
+        p.free();
+        p.free();
+    } else {
+        p.again(screen);
+    }
+    let e = ease(m.out);
+    if e < 1.0 && !m.above.is_empty() {
+        p.faint((1.0 - m.out).powi(2));
+        p.grow(1.0 - 0.03 * e, x, y);
+        p.again(&m.above);
+        p.free();
+        p.free();
+    }
+    // what the finger has just left grows dark again
+    let glow = |p: &mut Pen| {
+        if m.gone < 1.0 && m.lit.w > 0.0 {
+            p.round(m.lit, corner(m.lit), a.theme().text, LIT * m.press.max(0.6) * (1.0 - m.gone));
+        }
+    };
+    if a.sheet == Sheet::None {
+        glow(&mut p);
+    }
+    let dark = |p: &mut Pen, by: f32| {
+        if by > 0.003 {
+            p.round(all, 0.0, (0, 0, 0), 0.5 * by);
+        }
+    };
+    let high = m.tall.get().max(1.0);
+    if m.down < 1.0 && !m.sheet.is_empty() {
+        let e = ease(m.down);
+        if a.sheet == Sheet::None {
+            dark(&mut p, (1.0 - e) * (1.0 - m.pull / high).max(0.0));
+        }
+        p.shift(0.0, m.pull + (high + 12.0 - m.pull).max(0.0) * e);
+        p.again(&m.sheet);
+        p.free();
+    }
+    if a.sheet != Sheet::None {
+        dark(&mut p, ease(m.rise) * (1.0 - m.pull / high).max(0.0));
+        p.shift(0.0, m.pull);
+        p.again(sheet);
+        glow(&mut p);
+        p.free();
+    }
+    p
+}
+/// How much brighter that is what a finger is on.
+const LIT: f32 = 0.1;
+fn corner(r: R) -> f32 {
+    if r.w == r.h { r.h / 2.0 } else { (r.h / 2.0).min(14.0) }
+}
+
+/// The screen, the sheet on it, and what can be tapped.
+fn parts(a: &App) -> (Vec<u8>, Vec<u8>, Hits) {
     let mut v = View { a, t: a.theme(), p: Pen::default(), hits: Vec::new() };
     a.most.set(0.0);
     if a.w < 1.0 {
-        return (v.p, v.hits);
+        return (Vec::new(), Vec::new(), v.hits);
     }
     if a.over == Over::None {
         if a.tab().home {
@@ -141,33 +215,30 @@ pub fn view(a: &App) -> (Pen, Hits) {
         }
         if a.news_shown() {
             v.news();
+        } else if a.usual_shown() {
+            v.usual();
         }
     } else {
-        let e = ease(a.show);
-        v.p.fill(R::new(0.0, 0.0, a.w, a.h), v.t.bg);
-        if e < 1.0 {
-            v.p.shift(0.0, 26.0 * (1.0 - e));
-        }
+        // (wider than the screen: it is a bit smaller while it comes)
+        v.p.fill(R::new(-30.0, -60.0, a.w + 60.0, a.h + 120.0), v.t.bg);
         match a.over {
             Over::Typing => v.typing(),
             Over::Tabs => v.tabs(),
             _ => v.list(),
         }
-        if e < 1.0 {
-            v.p.free();
-            // it comes out of the ground
-            v.p.round(R::new(0.0, 0.0, a.w, a.h), 0.0, v.t.bg, 1.0 - e);
-        }
     }
     if a.sheet == Sheet::None {
         v.note();
     }
-    v.press();
+    if a.sheet == Sheet::None {
+        v.press();
+    }
+    let screen = std::mem::take(&mut v.p).done();
     if a.sheet != Sheet::None {
         v.sheet();
         v.press();
     }
-    (v.p, v.hits)
+    (screen, v.p.done(), v.hits)
 }
 
 struct View<'a> {
@@ -188,8 +259,7 @@ impl View<'_> {
             return;
         }
         if let Some((r, _)) = self.hits.iter().rev().find(|h| h.1 == *act) {
-            let c = if r.w == r.h { r.h / 2.0 } else { (r.h / 2.0).min(14.0) };
-            self.p.round(*r, c, self.t.text, 0.09);
+            self.p.round(*r, corner(*r), self.t.text, LIT * self.a.motion.press);
         }
     }
     fn icon(&mut self, icon: &str, r: R, c: Rgb) {
@@ -222,11 +292,18 @@ impl View<'_> {
             self.p.text(&letter(name), r, r.h * 0.42, true, Side::Center, color(h, &self.t));
         }
     }
-    fn toggle(&mut self, x: f32, y: f32, on: bool) {
-        let r = R::new(x - 44.0, y - 12.0, 44.0, 24.0);
-        self.p.round(r, 12.0, if on { self.t.acc } else { self.t.line }, 1.0);
-        let k = R::new(if on { r.x + 22.0 } else { r.x + 2.0 }, r.y + 2.0, 20.0, 20.0);
-        self.p.round(k, 10.0, if on && !self.t.light { self.t.bg } else { WHITE }, 1.0);
+    /// A switch. `act` is what turns it: then it is known how it was before.
+    fn toggle(&mut self, x: f32, y: f32, on: bool, act: &Act) {
+        let m = &self.a.motion;
+        let to = on as u8 as f32;
+        let at = match &m.flip {
+            Some((a, was)) if a == act && *was != on => (1.0 - to) + (2.0 * to - 1.0) * ease(m.turn),
+            _ => to,
+        };
+        m.knobs.borrow_mut().push((act.clone(), on));
+        let (t, r) = (self.t, R::new(x - 44.0, y - 12.0, 44.0, 24.0));
+        self.p.round(r, 12.0, mix(t.line, t.acc, at), 1.0);
+        self.p.round(R::new(r.x + 2.0 + 20.0 * at, r.y + 2.0, 20.0, 20.0), 10.0, mix(WHITE, if t.light { WHITE } else { t.bg }, at), 1.0);
     }
 
     // ---------------------------------------------------------------- page and home page
@@ -363,9 +440,11 @@ impl View<'_> {
         if tab.home {
             return;
         }
-        if tab.load < 100 {
-            self.p.fill(R::new(0.0, y, w, 2.5), t.line);
-            self.p.fill(R::new(0.0, y, w * tab.load.max(5) as f32 / 100.0, 2.5), t.acc);
+        let m = &self.a.motion;
+        if tab.load < 100 || m.fade > 0.0 {
+            let (at, e) = if m.still { (tab.load as f32, 1.0) } else { (m.bar, m.fade.max((tab.load < 100) as u8 as f32)) };
+            self.p.round(R::new(0.0, y, w, 2.5), 0.0, t.line, e);
+            self.p.round(R::new(0.0, y, w * at.max(5.0) / 100.0, 2.5), 0.0, t.acc, e);
         } else if t.light && y < BAR {
             self.p.fill(R::new(0.0, y + 1.5, w, 1.0), t.line);
         }
@@ -531,17 +610,11 @@ impl View<'_> {
     fn news(&mut self) {
         let (a, t) = (self.a, self.t);
         let Some(i) = &a.news.info else { return };
-        let w = (a.w - 16.0).min(480.0);
         let loads = matches!(a.news.step, Step::Loads | Step::Checks);
         let here = a.news.step == Step::Here;
         let h = if loads { 84.0 } else { 134.0 };
-        // below the bar, or from the very top if there is none
-        let (bar, home) = (a.edges().0, a.tab().home);
-        let r = R::new((a.w - w) / 2.0, bar + 8.0, w, h);
-        self.p.clip(R::new(0.0, if home { 0.0 } else { bar }, a.w, a.h));
-        self.p.shift(0.0, (ease(a.news.drop) - 1.0) * (h + 8.0 + if home { bar } else { 0.0 }));
-        self.p.round(r, 18.0, if t.light { t.panel } else { t.panel2 }, 1.0);
-        self.p.frame(r.inset(0.5), 18.0, 1.0, t.line);
+        let r = self.banner(h, a.news.drop);
+        let w = r.w;
         self.hit(r, Act::NewsRead);
         self.icon(LOAD, R::new(r.x + 18.0, r.y + 22.0, 24.0, 24.0), t.acc);
         let text = R::new(r.x + 58.0, r.y + 9.0, w - 58.0 - 18.0, 50.0);
@@ -572,16 +645,44 @@ impl View<'_> {
             say = format!("Tap Install, then tap Interust {}.apk", i.version);
         }
         self.two(&format!("Interust {} is {}", i.version, if here { "downloaded" } else { "out" }), &say, text, t.text);
-        let bw = (w - 48.0) / 2.0;
+        self.choice(r, ("Later", Act::NewsLater), (if here { "Install" } else { "Update" }, Act::NewsGo));
+    }
+    /// The ground of what comes down from the top. `p.free()` twice when it is full, or `choice`.
+    fn banner(&mut self, h: f32, drop: f32) -> R {
+        let (a, t) = (self.a, self.t);
+        let w = (a.w - 16.0).min(480.0);
+        // below the bar, or from the very top if there is none
+        let (bar, home) = (a.edges().0, a.tab().home);
+        let r = R::new((a.w - w) / 2.0, bar + 8.0, w, h);
+        self.p.clip(R::new(0.0, if home { 0.0 } else { bar }, a.w, a.h));
+        self.p.shift(0.0, (ease(drop) - 1.0) * (h + 8.0 + if home { bar } else { 0.0 }));
+        self.p.round(r, 18.0, if t.light { t.panel } else { t.panel2 }, 1.0);
+        self.p.frame(r.inset(0.5), 18.0, 1.0, t.line);
+        r
+    }
+    /// The two answers at the end of a banner.
+    fn choice(&mut self, r: R, no: (&str, Act), yes: (&str, Act)) {
+        let t = self.t;
+        let bw = (r.w - 48.0) / 2.0;
         let (n, y) = (R::new(r.x + 16.0, r.y + 78.0, bw, 42.0), R::new(r.x + 32.0 + bw, r.y + 78.0, bw, 42.0));
         self.p.frame(n.inset(0.5), 21.0, 1.0, t.line);
-        self.p.text("Later", n, 15.0, false, Side::Center, t.text);
-        self.hit(n, Act::NewsLater);
+        self.p.text(no.0, n, 15.0, false, Side::Center, t.text);
+        self.hit(n, no.1);
         self.p.round(y, 21.0, t.acc, 1.0);
-        self.p.text(if here { "Install" } else { "Update" }, y, 15.0, true, Side::Center, t.ink);
-        self.hit(y, Act::NewsGo);
+        self.p.text(yes.0, y, 15.0, true, Side::Center, t.ink);
+        self.hit(y, yes.1);
         self.p.free();
         self.p.free();
+    }
+    /// May Interust open the links of other apps?
+    fn usual(&mut self) {
+        let (a, t) = (self.a, self.t);
+        let r = self.banner(134.0, a.usual.drop);
+        self.hit(r, Act::Nothing);
+        self.icon(GLOBE, R::new(r.x + 18.0, r.y + 22.0, 24.0, 24.0), t.acc);
+        let say = if a.usual.who.is_empty() { "Your phone uses another browser now".into() } else { format!("Your phone uses {} now", a.usual.who) };
+        self.two("Open links in Interust?", &say, R::new(r.x + 58.0, r.y + 9.0, r.w - 76.0, 50.0), t.text);
+        self.choice(r, ("Not now", Act::UsualNo), ("Yes", Act::UsualYes));
     }
     /// All that is new, to read.
     fn read_news(&mut self, e: f32) {
@@ -683,14 +784,44 @@ impl View<'_> {
                 at = a.groups.get(g).map(|g| (g.paint(t.light), r.y));
             }
         }
+        // (below the cards: one that is on its way may pass over it)
+        let hint = a.tabs.len() > 1;
+        let y = last + 14.0;
+        if hint {
+            self.p.text("Hold a tab, then drag it onto a group or another tab", R::new(12.0, y + 56.0, w - 24.0, 24.0), 13.0, false, Side::Center, t.muted);
+        }
+        let (bw, two) = ((w - 36.0) / 2.0, [("Close all", BIN, Act::ShutAll), ("Reopen closed", UNDO, Act::Reopen)]);
+        for (i, (name, icon, act)) in two.into_iter().enumerate() {
+            let r = R::new(12.0 + i as f32 * (bw + 12.0), y, bw, 46.0);
+            self.p.frame(r.inset(0.5), 23.0, 1.0, t.line);
+            self.icon(icon, R::new(r.x + 16.0, r.y + 13.0, 20.0, 20.0), t.muted);
+            self.left(name, R::new(r.x + 44.0, r.y, r.w - 54.0, r.h), 14.0, t.text);
+            self.hit(r, act);
+        }
         for (s, r) in l {
-            if r.y >= h || r.y + r.h <= BAR {
+            // it may still be on its way to this place
+            let (is, id) = match s {
+                Spot::Tab(i) => (true, a.tabs[i].id),
+                Spot::Group(g) => (false, a.groups[g].id),
+            };
+            let from = a.motion.from(is, id, r);
+            let (dx, dy) = from.unwrap_or_default();
+            if r.y + dy.min(0.0) >= h || r.y + r.h + dy.max(0.0) <= BAR {
                 continue;
             }
+            match from {
+                Some((0.0, 0.0)) => {}
+                Some(_) => self.p.shift(dx, dy),
+                None => self.p.faint(ease(a.motion.slip)),
+            }
+            let moved = from != Some((0.0, 0.0));
             let i = match s {
                 Spot::Tab(i) => i,
                 Spot::Group(g) => {
                     self.group(g, r);
+                    if moved {
+                        self.p.free();
+                    }
                     if aim == Aim::Group(a.groups[g].id) {
                         self.p.frame(R::new(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0), 17.0, 3.0, a.groups[g].paint(t.light));
                     }
@@ -700,7 +831,7 @@ impl View<'_> {
             let tab = &a.tabs[i];
             let push = a.pushed(tab.id);
             if push != 0.0 {
-                self.p.pale((1.0 - push.abs() / 260.0).max(0.15), r);
+                self.p.faint((1.0 - push.abs() / 260.0).max(0.15));
                 self.p.shift(push, 0.0);
             }
             match a.drag.filter(|d| d.id == tab.id) {
@@ -722,25 +853,15 @@ impl View<'_> {
                 self.p.free();
                 self.p.free();
             }
+            if moved {
+                self.p.free();
+            }
             self.hit(r, Act::Tab(tab.id));
             self.hit(x, Act::Shut(tab.id));
         }
-        let hint = a.tabs.len() > 1;
         // (while a tab is carried there has to be room above the strip)
         let more = if a.drag.is_some() { STRIP } else { 0.0 };
         a.most.set((last + a.scroll + if hint { 112.0 } else { 78.0 } + more - h).max(0.0));
-        let y = last + 14.0;
-        if hint {
-            self.p.text("Hold a tab, then drag it onto a group or another tab", R::new(12.0, y + 56.0, w - 24.0, 24.0), 13.0, false, Side::Center, t.muted);
-        }
-        let (bw, l) = ((w - 36.0) / 2.0, [("Close all", BIN, Act::ShutAll), ("Reopen closed", UNDO, Act::Reopen)]);
-        for (i, (name, icon, act)) in l.into_iter().enumerate() {
-            let r = R::new(12.0 + i as f32 * (bw + 12.0), y, bw, 46.0);
-            self.p.frame(r.inset(0.5), 23.0, 1.0, t.line);
-            self.icon(icon, R::new(r.x + 16.0, r.y + 13.0, 20.0, 20.0), t.muted);
-            self.left(name, R::new(r.x + 44.0, r.y, r.w - 54.0, r.h), 14.0, t.text);
-            self.hit(r, act);
-        }
         self.p.free();
         let n = a.tabs.len();
         self.head(&if n == 1 { "1 tab".into() } else { format!("{n} tabs") });
@@ -1020,7 +1141,10 @@ impl View<'_> {
                 (tint::NAMES[i], own.as_str(), None)
             }
             Set::Suggest => ("Suggestions while you type", "From your own history and bookmarks", Some(x.suggest)),
-            Set::Default => ("Default browser", "Links in other apps open in Interust", None),
+            Set::Default => {
+                own = a.usual_say();
+                ("Default browser", own.as_str(), None)
+            }
             Set::Wall => ("Wallpaper", if x.wall > 0 { "Choose another picture" } else { "Choose a picture for the home page" }, None),
             Set::WallOff => ("Remove the wallpaper", "", None),
             Set::Soft => ("Soften the wallpaper", "Darker, so all is easy to read", Some(x.soft)),
@@ -1030,6 +1154,7 @@ impl View<'_> {
             Set::Print => ("Block fingerprinting", "Makes it hard to tell your phone from others", Some(x.print)),
             Set::Clean => ("Forget cookies when closed", "Signs you out when you swipe Interust away", Some(x.forget)),
             Set::Safe => ("Warn about dangerous websites", "Google Safe Browsing, the same as in Chrome", Some(x.safe)),
+            Set::Spare => ("Save battery", "Websites move at most 60 times a second", Some(x.spare)),
             Set::Parts => ("Faster downloads", "Loads large files in up to 4 parts at once", Some(x.parts)),
             Set::Keys => ("Save and fill in passwords", "Locked by your phone, never from incognito", Some(x.keys)),
             Set::KeysOpen => ("Passwords", "See, search and bring in passwords", None),
@@ -1057,7 +1182,7 @@ impl View<'_> {
         let red = matches!(s, Set::ClearAll | Set::ClearHistory | Set::WallOff | Set::KeysClear);
         self.two(name, say, R::new(20.0, r.y, r.w - 20.0 - end, r.h), if red { RED } else { t.text });
         if let Some(on) = on {
-            self.toggle(r.w - 20.0, r.y + r.h / 2.0, on);
+            self.toggle(r.w - 20.0, r.y + r.h / 2.0, on, &Act::Set(s));
         }
         if let Some(i) = App::tint_of(s) {
             let c = R::new(r.w - 50.0, r.y + (r.h - 30.0) / 2.0, 30.0, 30.0);
@@ -1071,10 +1196,8 @@ impl View<'_> {
 
     fn sheet(&mut self) {
         let a = self.a;
-        let e = ease(a.rise);
-        let all = R::new(0.0, 0.0, a.w, a.h);
-        self.p.round(all, 0.0, (0, 0, 0), 0.5 * e);
-        self.hit(all, Act::Close);
+        let e = ease(a.motion.rise);
+        self.hit(R::new(0.0, 0.0, a.w, a.h), Act::Close);
         let l = |s: &str, i: &'static str, act: Act| (s.to_string(), i, act);
         match &a.sheet {
             Sheet::None => {}
@@ -1314,7 +1437,7 @@ impl View<'_> {
     /// What the memory is used for, as Android counts it.
     fn memory(&mut self, e: f32) {
         let (a, t) = (self.a, self.t);
-        let r = self.ground(78.0 + a.mem_of.len() as f32 * 34.0 + 86.0, e);
+        let r = self.ground(78.0 + a.mem_of.len() as f32 * 34.0 + 40.0 + 86.0, e);
         self.p.text("Memory", R::new(r.x + 22.0, r.y + 12.0, r.w - 44.0, 34.0), 17.0, true, Side::Left, t.text);
         self.left(&format!("Interust uses {} MB, without the websites", a.mem.0), R::new(r.x + 22.0, r.y + 43.0, r.w - 44.0, 22.0), 13.0, t.muted);
         for (i, (name, mb)) in a.mem_of.iter().enumerate() {
@@ -1322,6 +1445,12 @@ impl View<'_> {
             self.left(name, R::new(r.x + 22.0, y, r.w - 120.0, 34.0), 15.0, t.text);
             self.p.text(&format!("{mb} MB"), R::new(r.x + r.w - 94.0, y, 80.0, 34.0), 15.0, false, Side::Center, t.text);
         }
+        // what costs the battery
+        let y = r.y + 82.0 + a.mem_of.len() as f32 * 34.0;
+        self.p.fill(R::new(r.x + 22.0, y - 3.0, r.w - 44.0, 1.0), t.line);
+        let time = |s: u64| if s < 100 { format!("{s} s") } else { format!("{} min", (s + 30) / 60) };
+        self.left("Processor time", R::new(r.x + 22.0, y, r.w - 180.0, 34.0), 15.0, t.text);
+        self.p.text(&format!("{} in {}", time(a.cpu.0), time(a.cpu.1)), R::new(r.x + r.w - 154.0, y, 140.0, 34.0), 15.0, false, Side::Center, t.text);
         let y = r.y + r.h - 58.0;
         let bw = (r.w - 48.0) / 2.0;
         let (n, b) = (R::new(r.x + 16.0, y, bw, 42.0), R::new(r.x + 32.0 + bw, y, bw, 42.0));
@@ -1338,6 +1467,7 @@ impl View<'_> {
         let (w, sh) = (self.a.w, self.a.h);
         let sw = (w - 12.0).min(520.0);
         let r = R::new((w - sw) / 2.0, (sh - h - 6.0).max(4.0), sw, h);
+        self.a.motion.tall.set(h + 6.0);
         self.p.shift(0.0, (1.0 - e) * (h + 6.0));
         self.p.round(r, 22.0, if self.t.light { self.t.panel } else { self.t.panel2 }, 1.0);
         self.hit(r, Act::Nothing);
@@ -1440,7 +1570,7 @@ impl View<'_> {
             self.icon(SHIELD, R::new(b.x + 20.0, b.y + 17.0, 24.0, 24.0), if on { t.acc } else { t.muted });
             let say = if on { format!("{} ads and trackers stopped here", a.mem.2) } else { "Nothing is blocked here".into() };
             self.two("Blocking on this website", &say, R::new(b.x + 58.0, b.y + 1.0, b.w - 130.0, b.h), t.text);
-            self.toggle(b.x + b.w - 18.0, b.y + b.h / 2.0, on);
+            self.toggle(b.x + b.w - 18.0, b.y + b.h / 2.0, on, &Act::Shield);
             self.hit(b, if a.set.ads || a.set.trackers { Act::Shield } else { Act::Go(Over::Settings) });
             y += shield;
         }

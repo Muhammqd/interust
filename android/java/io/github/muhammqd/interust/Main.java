@@ -157,6 +157,7 @@ public class Main extends Activity implements Paper.Finger {
         JSONObject v = put(put(put(say("start"), "dir", getFilesDir().getPath()), "private", secret()), "dark", dark(getResources().getConfiguration()));
         put(put(v, "zone", TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000), "logos", new JSONArray(shelf.hosts()));
         put(v, "lang", java.util.Locale.getDefault().getLanguage());
+        put(v, "still", still());
         put(v, "fresh", old == null); // else Android had only put it aside
         try {
             put(v, "version", getPackageManager().getPackageInfo(getPackageName(), 0).versionName);
@@ -197,6 +198,8 @@ public class Main extends Activity implements Paper.Finger {
             tell(put(put(say("visit"), "url", i.getDataString()), "app", true));
         } else if (Intent.ACTION_WEB_SEARCH.equals(i.getAction()) && i.getStringExtra("query") != null) {
             tell(put(say("search"), "t", i.getStringExtra("query")));
+        } else if (Intent.ACTION_SEND.equals(i.getAction()) && i.getCharSequenceExtra(Intent.EXTRA_TEXT) != null) {
+            tell(put(say("shared"), "t", i.getCharSequenceExtra(Intent.EXTRA_TEXT).toString()));
         }
     }
 
@@ -303,9 +306,9 @@ public class Main extends Activity implements Paper.Finger {
             top = Math.round((float) r.optDouble("top", 0) * dp);
             low = Math.round((float) r.optDouble("low", 0) * dp);
             show(front, top, low);
-            paper.moves(r.optBoolean("frame"));
-            if (r.optBoolean("frame") && !gliding) glide();
-            paper.invalidate();
+            paper.moves(moves = r.optBoolean("frame"));
+            if (moves && !gliding && !swaps) glide();
+            paper.look();
         } finally {
             busy = false;
         }
@@ -319,6 +322,9 @@ public class Main extends Activity implements Paper.Finger {
         if (above != c.optInt(0)) getWindow().setStatusBarColor(above = c.optInt(0));
         if (below != c.optInt(1)) getWindow().setNavigationBarColor(below = c.optInt(1));
     }
+
+    /** Something still moves. */
+    private boolean moves;
 
     /** One more step of a list that rolls by itself. */
     private void glide() {
@@ -370,10 +376,19 @@ public class Main extends Activity implements Paper.Finger {
                 rebuild(on);
             }
         };
+        final byte[] last = paper.shown();
         cover = new View(this) {
             @Override
             protected void onDraw(android.graphics.Canvas c) {
                 super.onDraw(c);
+                // it looks like what is behind it: nobody has to see that the window goes
+                int[] own = new int[2], there = new int[2];
+                getLocationOnScreen(own);
+                paper.getLocationOnScreen(there);
+                c.save();
+                c.translate(there[0] - own[0], there[1] - own[1]);
+                paper.paint(c, last);
+                c.restore();
                 later.postDelayed(go, 34); // now it is on the screen
             }
         };
@@ -381,7 +396,7 @@ public class Main extends Activity implements Paper.Finger {
         cover.setWillNotDraw(false);
         try {
             WindowManager.LayoutParams l = new WindowManager.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.TYPE_APPLICATION,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, android.graphics.PixelFormat.OPAQUE);
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, android.graphics.PixelFormat.TRANSLUCENT);
             getWindowManager().addView(cover, l);
         } catch (RuntimeException e) {
             cover = null; // it goes without
@@ -414,9 +429,38 @@ public class Main extends Activity implements Paper.Finger {
         later.postDelayed(new Runnable() {
             @Override
             public void run() {
-                uncover();
+                if (moves && !gliding && !swaps) glide();
+                fade(5);
             }
         }, 90);
+    }
+
+    /** The cover grows pale and goes. */
+    private void fade(final int left) {
+        final View c = cover;
+        if (c == null || left == 0 || still()) {
+            uncover();
+            return;
+        }
+        try {
+            WindowManager.LayoutParams l = (WindowManager.LayoutParams) c.getLayoutParams();
+            l.alpha = left / 6f;
+            getWindowManager().updateViewLayout(c, l);
+        } catch (RuntimeException e) {
+            uncover();
+            return;
+        }
+        later.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (cover == c) fade(left - 1);
+            }
+        }, 16);
+    }
+
+    /** Is the phone set to do without animations? */
+    private boolean still() {
+        return android.provider.Settings.Global.getFloat(getContentResolver(), android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1) == 0;
     }
 
     private void uncover() {
@@ -435,6 +479,7 @@ public class Main extends Activity implements Paper.Finger {
         WebView p = pages.get(id);
         switch (a.optString("a")) {
             case "open": {
+                videos();
                 if (!chip) {
                     View d = getWindow().peekDecorView();
                     if (d != null && d.isAttachedToWindow()) {
@@ -469,7 +514,7 @@ public class Main extends Activity implements Paper.Finger {
                 shelf.drop(id);
                 drop(id);
                 break;
-            case "snap": if (p != null && p.getVisibility() == View.VISIBLE) shelf.snap(id, p); break;
+            case "snap": if (p != null && p.getVisibility() == View.VISIBLE) snap(id, p, a.optBoolean("plain")); break;
             case "find":
                 if (p == null) break;
                 if (a.optString("t").isEmpty()) p.clearMatches();
@@ -524,7 +569,7 @@ public class Main extends Activity implements Paper.Finger {
             case "forgetdoc": break; // (the file itself is still named for "Delete the file")
             case "nowall": shelf.noPaper(); break;
             case "pickwall": ask(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"), 3); break;
-            case "default": ask(new Intent("android.settings.MANAGE_DEFAULT_APPS_SETTINGS"), 0); break;
+            case "default": usual(); break;
             case "offer": offer(url, null, null, 0, a.optString("page")); break;
             case "fetch": fetch(a); break;
             case "hold": Fetch.hold(id); break;
@@ -544,6 +589,12 @@ public class Main extends Activity implements Paper.Finger {
             case "mem": memory(pages.get(id)); break;
             case "idle": idle(a.optLong("n"), a.optLong("ms")); break;
             case "lean": lean(a.optBoolean("soft")); break;
+            case "chip": {
+                View d = getWindow().peekDecorView();
+                if (d != null && d.isAttachedToWindow()) swap(true);
+                break;
+            }
+            case "aside": aside(a.optLong("ms")); break;
             case "night": Night.plan(app, a.optLong("ms")); break;
             case "pickdir": ask(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 6); break;
             case "inside": inside(a); break;
@@ -560,6 +611,33 @@ public class Main extends Activity implements Paper.Finger {
             case "leave": moveTaskToBack(true); break;
             default: break;
         }
+    }
+
+    /**
+     * What the page looks like now, small. The graphics chip copies it from the screen; to paint it anew would take so
+     * long that one sees it. `plain`: nothing lies over it there.
+     */
+    private void snap(final long id, final WebView p, boolean plain) {
+        int[] at = new int[2];
+        p.getLocationInWindow(at);
+        if (plain && chip && !swaps && p.getWidth() > 8 && p.getHeight() > 8 && getWindow().peekDecorView() != null) {
+            try {
+                final android.graphics.Bitmap b = android.graphics.Bitmap.createBitmap(p.getWidth() / 4, p.getHeight() / 4, android.graphics.Bitmap.Config.ARGB_8888);
+                android.view.PixelCopy.request(getWindow(), new android.graphics.Rect(at[0], at[1], at[0] + p.getWidth(), at[1] + p.getHeight()), b, new android.view.PixelCopy.OnPixelCopyFinishedListener() {
+                    @Override
+                    public void onPixelCopyFinished(int how) {
+                        if (how == android.view.PixelCopy.SUCCESS) shelf.snapped(id, b);
+                        else if (pages.get(id) == p) shelf.snap(id, p);
+                        paper.invalidate();
+                    }
+                }, later);
+                return;
+            } catch (RuntimeException | OutOfMemoryError e) {
+                // then it is painted
+            }
+        }
+        shelf.snap(id, p);
+        paper.invalidate();
     }
 
     private void forgetOpen(long id) {
@@ -613,6 +691,7 @@ public class Main extends Activity implements Paper.Finger {
             l.bottomMargin = low;
             web.setLayoutParams(l);
         }
+        rate(id != 0);
         for (Map.Entry<Long, WebView> e : pages.entrySet()) {
             boolean on = e.getKey() == id;
             WebView p = e.getValue();
@@ -627,6 +706,17 @@ public class Main extends Activity implements Paper.Finger {
         }
     }
 
+    private boolean spare;
+
+    /** Websites move at most 60 times a second, if the user wants to save the battery. */
+    private void rate(boolean page) {
+        float to = spare && page ? 60 : 0;
+        WindowManager.LayoutParams l = getWindow().getAttributes();
+        if (l.preferredRefreshRate == to) return;
+        l.preferredRefreshRate = to;
+        getWindow().setAttributes(l);
+    }
+
     /** Counts down a quiet time; as long as something plays, nothing is quiet. */
     private void idle(final long n, final long ms) {
         later.postDelayed(new Runnable() {
@@ -636,6 +726,52 @@ public class Main extends Activity implements Paper.Finger {
                 else tell(put(say("idle"), "n", n));
             }
         }, ms);
+    }
+
+    private static boolean asked4video;
+
+    /** Before the first page: which videos would cost a lot of battery? */
+    private void videos() {
+        if (asked4video) return;
+        asked4video = true;
+        slowly(new Runnable() {
+            @Override
+            public void run() {
+                tellLater(put(say("slow"), "l", new JSONArray(Video.slow())));
+            }
+        });
+    }
+
+    /** Pages behind another one have worked long enough, unless something plays. */
+    private void aside(final long ms) {
+        later.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (((android.media.AudioManager) getSystemService(Context.AUDIO_SERVICE)).isMusicActive()) later.postDelayed(this, ms);
+                else tell(say("aside"));
+            }
+        }, ms);
+    }
+
+    /** The clocks of all pages stand still: nobody sees Interust, nothing plays and nothing is loaded. */
+    private static boolean halted;
+    private final Runnable halt = new Runnable() {
+        @Override
+        public void run() {
+            if (!stopped || halted || pages.isEmpty()) return;
+            if (((android.media.AudioManager) getSystemService(Context.AUDIO_SERVICE)).isMusicActive() || !Fetch.ALL.isEmpty() || !taken.isEmpty()) {
+                later.postDelayed(this, 60000);
+                return;
+            }
+            halted = true;
+            pages.values().iterator().next().pauseTimers(); // (it holds for all of them)
+        }
+    };
+
+    private void goOn(WebView w) {
+        if (!halted) return;
+        halted = false;
+        w.resumeTimers();
     }
 
     /** What can be given back without ending the program. */
@@ -666,6 +802,9 @@ public class Main extends Activity implements Paper.Finger {
             }
         }, 300);
     }
+
+    /** when the program was started */
+    private static final long BORN = android.os.SystemClock.elapsedRealtime();
 
     /** Has a page started the web engine? Its memory comes back only when the program ends. */
     private static boolean engine;
@@ -737,6 +876,7 @@ public class Main extends Activity implements Paper.Finger {
                 Debug.MemoryInfo m = new Debug.MemoryInfo();
                 Debug.getMemoryInfo(m);
                 final JSONObject v = put(put(say("mem"), "own", m.getTotalPss() / 1024), "free", phone.availMem >> 20);
+                put(put(v, "cpu", android.os.Process.getElapsedCpuTime() / 1000), "since", (android.os.SystemClock.elapsedRealtime() - BORN) / 1000);
                 put(v, "stopped", stopped);
                 String[][] of = {{"Web engine and data", "native-heap", "private-other"}, {"Drawing", "graphics"}, {"Programs", "code"}, {"Java", "java-heap", "stack"}, {"Shared with other apps", "system"}};
                 JSONArray l = new JSONArray();
@@ -808,6 +948,7 @@ public class Main extends Activity implements Paper.Finger {
         edit.setHintTextColor(s.optInt("muted"));
         edit.setHighlightColor(s.optInt("acc") & 0xffffff | 0x55000000);
         Fetch.limit = s.optLong("limit");
+        spare = s.optBoolean("spare");
         js = s.optString("js");
         pw = s.optString("pw");
         off = new HashSet<>(strings(s.optJSONArray("off")));
@@ -916,6 +1057,7 @@ public class Main extends Activity implements Paper.Finger {
                     @Override
                     public void run() {
                         shelf.forget(host);
+                        paper.invalidate();
                         if (!isDestroyed()) tell(put(say("logo"), "host", host));
                     }
                 });
@@ -1170,6 +1312,61 @@ public class Main extends Activity implements Paper.Finger {
     }
 
     /** Asks another app, if there is one. */
+    // ------------------------------------------------------------ the default browser
+
+    private static final String BROWSER = "android.app.role.BROWSER";
+    private long asked;
+
+    /** Is Interust the default browser? Since Android 10 that is a "role" (not known to the android.jar of old tools). */
+    private boolean usually() {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            try {
+                Object r = getSystemService("role");
+                return (Boolean) r.getClass().getMethod("isRoleHeld", String.class).invoke(r, BROWSER);
+            } catch (Exception e) {
+                // then as before
+            }
+        }
+        ResolveInfo i = opens();
+        return i != null && i.activityInfo.packageName.equals(getPackageName());
+    }
+
+    /** What opens a link now. */
+    private ResolveInfo opens() {
+        return getPackageManager().resolveActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com/")).addCategory(Intent.CATEGORY_BROWSABLE), PackageManager.MATCH_DEFAULT_ONLY);
+    }
+
+    private void tellUsual() {
+        if (secret()) return;
+        try {
+            boolean own = usually();
+            ResolveInfo i = own ? null : opens();
+            // ("android" is the list to choose from)
+            boolean name = i != null && !i.activityInfo.packageName.equals("android") && !i.activityInfo.packageName.equals(getPackageName());
+            tell(put(put(say("usual"), "own", own), "who", name ? String.valueOf(i.loadLabel(getPackageManager())) : ""));
+        } catch (RuntimeException e) {
+            // it stays unknown, and nobody is asked
+        }
+    }
+
+    /** Android asks the user whether Interust may be the default browser. */
+    private void usual() {
+        if (android.os.Build.VERSION.SDK_INT >= 29 && !usually()) {
+            try {
+                Object r = getSystemService("role");
+                if ((Boolean) r.getClass().getMethod("isRoleAvailable", String.class).invoke(r, BROWSER)) {
+                    Intent i = (Intent) r.getClass().getMethod("createRequestRoleIntent", String.class).invoke(r, BROWSER);
+                    asked = android.os.SystemClock.elapsedRealtime();
+                    ask(i, 7);
+                    return;
+                }
+            } catch (Exception e) {
+                // the list of Android does it, too
+            }
+        }
+        ask(new Intent("android.settings.MANAGE_DEFAULT_APPS_SETTINGS"), 0);
+    }
+
     private void ask(Intent i, int what) {
         try {
             startActivityForResult(i, what);
@@ -1411,6 +1608,8 @@ public class Main extends Activity implements Paper.Finger {
 
     private WebView make(final long id) {
         final WebView w = new WebView(this);
+        goOn(w);
+        w.setBackgroundColor(ground); // no white flash before the page is there
         WebSettings s = w.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -1475,6 +1674,12 @@ public class Main extends Activity implements Paper.Finger {
         w.setVisibility(View.INVISIBLE);
         web.addView(w, fill());
         pages.put(id, w);
+        return w;
+    }
+
+    /** A page that is written by another one counts on white paper. */
+    private static WebView white(WebView w) {
+        w.setBackgroundColor(android.graphics.Color.WHITE);
         return w;
     }
 
@@ -1586,9 +1791,14 @@ public class Main extends Activity implements Paper.Finger {
             run(w);
         }
 
+        public void onPageCommitVisible(WebView w, String url) {
+            white(w);
+        }
+
         @Override
         public void onPageFinished(WebView w, String url) {
             if (pages.get(id) != w || hidden.containsKey(id)) return;
+            white(w);
             run(w);
             address(w, w.getUrl() == null ? url : w.getUrl());
             if (w.getTitle() != null) tell(put(about("title", id), "t", w.getTitle()));
@@ -1644,7 +1854,7 @@ public class Main extends Activity implements Paper.Finger {
                     }
                 }.obtainMessage());
             }
-            ((WebView.WebViewTransport) to.obj).setWebView(make(n));
+            ((WebView.WebViewTransport) to.obj).setWebView(white(make(n)));
             to.sendToTarget();
             later.postDelayed(new Runnable() {
                 @Override
@@ -1678,7 +1888,9 @@ public class Main extends Activity implements Paper.Finger {
         public void onReceivedIcon(WebView w, Bitmap b) {
             String h = secret() || pages.get(id) != w || hidden.containsKey(id) || w.getUrl() == null ? "" : host(w.getUrl());
             if (h.isEmpty() || b == null || b.getWidth() < 24 || shelf.has(h)) return;
-            if (shelf.save(h, b)) tell(put(say("logo"), "host", h));
+            if (!shelf.save(h, b)) return;
+            tell(put(say("logo"), "host", h));
+            paper.invalidate();
         }
 
         @Override
@@ -1763,6 +1975,8 @@ public class Main extends Activity implements Paper.Finger {
                 toast("This folder cannot be used.");
             }
         }
+        // Android does not ask any more after two times no. Then it answers at once, and the user finds nothing but the list
+        if (what == 7 && result != RESULT_OK && android.os.SystemClock.elapsedRealtime() - asked < 600) ask(new Intent("android.settings.MANAGE_DEFAULT_APPS_SETTINGS"), 0);
         if (what == 4) tell(put(say("owner"), "ok", result == RESULT_OK));
         if (what == 5 && result == RESULT_OK && data != null && data.getData() != null) keys(data.getData());
         if (what != 1 || wantsFiles == null) return;
@@ -1780,12 +1994,16 @@ public class Main extends Activity implements Paper.Finger {
     protected void onStart() {
         super.onStart();
         stopped = false;
+        later.removeCallbacks(halt);
+        if (!pages.isEmpty()) goOn(pages.values().iterator().next());
     }
 
     @Override
     protected void onStop() {
         super.onStop();
         stopped = true;
+        later.removeCallbacks(halt);
+        later.postDelayed(halt, 20000);
     }
 
     @Override
@@ -1800,7 +2018,8 @@ public class Main extends Activity implements Paper.Finger {
     protected void onResume() {
         super.onResume();
         if (pages.containsKey(shown)) pages.get(shown).onResume();
-        tell(say("resume"));
+        tell(put(say("resume"), "still", still()));
+        tellUsual();
     }
 
     @Override

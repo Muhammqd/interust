@@ -132,12 +132,22 @@ final class Shelf implements Paper.Pictures {
             c.scale(.25f, .25f);
             c.translate(-page.getScrollX(), -page.getScrollY());
             page.draw(c);
-            tabs.remove("tab:" + id);
-            tabs.put("tab:" + id, b);
-            if (tabs.size() > TABS) tabs.remove(tabs.keySet().iterator().next());
+            keep(id, b);
         } catch (RuntimeException | OutOfMemoryError e) {
             // then its card shows a letter
         }
+    }
+
+    /** The same, copied from the screen. */
+    void snapped(long id, Bitmap b) {
+        Bitmap small = b.copy(Bitmap.Config.RGB_565, false); // half the memory
+        keep(id, small == null ? b : small);
+    }
+
+    private void keep(long id, Bitmap b) {
+        tabs.remove("tab:" + id);
+        tabs.put("tab:" + id, b);
+        if (tabs.size() > TABS) tabs.remove(tabs.keySet().iterator().next());
     }
 
     void drop(long id) {

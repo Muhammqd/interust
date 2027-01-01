@@ -67,13 +67,49 @@ final class Paper extends View {
 
     @Override
     protected void onDraw(Canvas c) {
-        ByteBuffer b = ByteBuffer.wrap(Core.draw()).order(ByteOrder.LITTLE_ENDIAN);
+        paint(c, shown);
+    }
+
+    /** what is on the screen, as the Rust part says it */
+    private byte[] shown = new byte[0];
+
+    byte[] shown() {
+        return shown;
+    }
+
+    /** Is it something new? Painting the same once more would only cost the battery. */
+    void look() {
+        byte[] now = Core.draw();
+        if (java.util.Arrays.equals(now, shown)) return;
+        shown = now;
+        invalidate();
+    }
+
+    void paint(Canvas c, byte[] list) {
+        ByteBuffer b = ByteBuffer.wrap(list).order(ByteOrder.LITTLE_ENDIAN);
         int whole = c.save();
         c.scale(dp, dp);
+        pale = 1;
+        depth = 0;
         while (b.hasRemaining()) {
             one(c, b, b.get());
         }
         c.restoreToCount(whole);
+    }
+
+    /** how strong the colours are now, and how strong they were before each thing that is still open */
+    private float pale = 1;
+    private float[] before = new float[32];
+    private int depth;
+
+    private void open(Canvas c) {
+        c.save();
+        if (depth == before.length) before = java.util.Arrays.copyOf(before, depth * 2);
+        before[depth++] = pale;
+    }
+
+    private int faint(int color) {
+        return pale >= 1 ? color : Math.round((color >>> 24) * pale) << 24 | color & 0xffffff;
     }
 
     private void one(Canvas c, ByteBuffer b, int op) {
@@ -115,7 +151,7 @@ final class Paper extends View {
                 text.setTypeface(bold);
                 float w = text.measureText(s1), x = box.centerX() - (w + text.measureText(s2)) / 2;
                 c.drawText(s1, x, middle(), text);
-                text.setColor(c2);
+                text.setColor(faint(c2));
                 c.drawText(s2, x + w, middle(), text);
                 break;
             }
@@ -157,22 +193,27 @@ final class Paper extends View {
                     }
                     Canvas k = new Canvas(kept);
                     k.scale(dp, dp);
+                    float was = pale;
+                    pale = 1;
                     lights(k);
+                    pale = was;
                     keptOf = ground.clone();
                 }
                 c.save();
                 c.scale(1 / dp, 1 / dp);
-                c.drawBitmap(kept, 0, 0, null);
+                fill(Color.BLACK); // (only how strong it is counts here)
+                c.drawBitmap(kept, 0, 0, paint);
                 c.restore();
                 break;
             }
             case 7:
                 rect(b);
-                c.save();
+                open(c);
                 c.clipRect(box);
                 break;
             case 8:
                 c.restore();
+                pale = before[--depth];
                 break;
             case 9: { // text in at most two lines
                 rect(b);
@@ -192,15 +233,9 @@ final class Paper extends View {
                 c.drawText(rest, 0, rest.length(), box.left, y, text);
                 break;
             }
-            case 10: { // all that follows in this box is paler
-                int pale = Math.round(b.getFloat() * 255);
-                rect(b);
-                c.saveLayerAlpha(box, pale);
-                break;
-            }
             case 11: { // a picture that fills its box
                 rect(b);
-                float corner = b.getFloat(), pale = b.getFloat();
+                float corner = b.getFloat(), strong = b.getFloat();
                 String name = string(b);
                 Bitmap m = pictures.get(name);
                 if (m == null) break;
@@ -210,7 +245,7 @@ final class Paper extends View {
                 fit.postTranslate(box.centerX() - m.getWidth() * s / 2, name.startsWith("tab:") ? box.top : box.centerY() - m.getHeight() * s / 2);
                 BitmapShader shader = new BitmapShader(m, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
                 shader.setLocalMatrix(fit);
-                fill(Color.argb(Math.round(pale * 255), 0, 0, 0));
+                fill(Color.argb(Math.round(strong * 255), 0, 0, 0));
                 paint.setShader(shader);
                 paint.setFilterBitmap(true);
                 c.drawRoundRect(box, corner, corner, paint);
@@ -218,8 +253,19 @@ final class Paper extends View {
                 break;
             }
             case 12: // all that follows is moved
-                c.save();
+                open(c);
                 c.translate(b.getFloat(), b.getFloat());
+                break;
+            case 13: { // larger or smaller, seen from a point
+                float by = b.getFloat(), x = b.getFloat(), y = b.getFloat();
+                open(c);
+                // (without the graphics chip every letter would have to be made anew for each size)
+                if (c.isHardwareAccelerated()) c.scale(by, by, x, y);
+                break;
+            }
+            case 14: // paler, each thing by itself: no large picture is needed in between
+                open(c);
+                pale *= b.getFloat();
                 break;
             default:
                 throw new IllegalStateException("op " + op);
@@ -266,7 +312,7 @@ final class Paper extends View {
 
     private void fill(int color) {
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(color);
+        paint.setColor(faint(color));
     }
 
     private void line(float width, int color) {
@@ -274,12 +320,12 @@ final class Paper extends View {
         paint.setStrokeCap(Paint.Cap.ROUND);
         paint.setStrokeJoin(Paint.Join.ROUND);
         paint.setStrokeWidth(width);
-        paint.setColor(color);
+        paint.setColor(faint(color));
     }
 
     private void font(float size, int color) {
         text.setTextSize(size);
-        text.setColor(color);
+        text.setColor(faint(color));
     }
 
     private float middle() {

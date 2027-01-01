@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::groups::{Drag, Group};
 use crate::keys::Keys;
+use crate::motion::{beyond, Motion};
 use crate::news::News;
 use crate::passwords::Vault;
 use crate::pen::{Pen, Rgb, Theme, ACCENTS, PRESETS, R};
@@ -24,6 +25,8 @@ use crate::{guess, siteicon};
 
 /// So many tabs keep their page in memory; the others are asleep and open again when they are looked at.
 const AWAKE: usize = 3;
+/// so long (seconds) a page may go on behind another one that is read
+const ASIDE: u64 = 900;
 pub const BAR: f32 = 56.0;
 /// The row of buttons, or the only bar, at the lower edge.
 pub const LOW: f32 = 50.0;
@@ -55,6 +58,8 @@ pub struct Tab {
     pub load: u8,
     /// counts up; the smallest was not looked at for longest
     seen: u64,
+    /// when it was in front for the last time
+    left: u64,
     /// opened by this tab: "back" closes it and returns there
     pub from: u64,
     /// opened by another app: "back" returns to that app
@@ -114,6 +119,8 @@ pub struct Settings {
     pub layout: u8,
     /// load large files in several parts at once
     pub parts: bool,
+    /// 60 pictures a second are enough
+    pub spare: bool,
     /// cookies: 0 all, 1 only of the website itself, 2 none
     pub cookies: u8,
     /// scripts that may not run: 0 none, 1 those of other websites, 2 all
@@ -134,7 +141,7 @@ pub struct Settings {
 }
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { engine: 0, suggest: true, theme: 0, accent: 0, ads: true, trackers: true, popups: true, keys: true, off: Vec::new(), allowed: Vec::new(), zoom: 100, desktop: false, limit: 0, wall: 0, soft: true, updates: true, translate: 1, tongue: String::new(), tongue_key: false, layout: 0, parts: true, cookies: 1, scripts: 0, print: true, forget: false, safe: true, own: [PRESETS[1].1, PRESETS[1].2, PRESETS[1].3], dir: String::new(), dir_name: String::new(), night: (1, 7) }
+        Settings { engine: 0, suggest: true, theme: 0, accent: 0, ads: true, trackers: true, popups: true, keys: true, off: Vec::new(), allowed: Vec::new(), zoom: 100, desktop: false, limit: 0, wall: 0, soft: true, updates: true, translate: 1, tongue: String::new(), tongue_key: false, layout: 0, parts: true, spare: false, cookies: 1, scripts: 0, print: true, forget: false, safe: true, own: [PRESETS[1].1, PRESETS[1].2, PRESETS[1].3], dir: String::new(), dir_name: String::new(), night: (1, 7) }
     }
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -270,6 +277,7 @@ pub enum Set {
     OwnText,
     OwnMain,
     Parts,
+    Spare,
     Layout,
     Tongue,
     TongueHow,
@@ -354,6 +362,8 @@ pub enum Act {
     KeyTrash,
     NewsGo,
     NewsLater,
+    UsualYes,
+    UsualNo,
     NewsStop,
     NewsRead,
     NewsLook,
@@ -403,6 +413,8 @@ struct Touch {
     last: (f32, f64),
     /// a tab that is pushed aside, or the address bar
     aside: f32,
+    /// it moves the sheet
+    pulls: bool,
 }
 /// A short message at the lower edge, with one thing to tap.
 pub struct Note {
@@ -434,6 +446,7 @@ pub struct App {
     pub downs: Vec<Down>,
     pub keys: Keys,
     pub news: News,
+    pub usual: crate::usual::Usual,
     pub tr: Tongue,
     /// the language of the phone
     pub lang: String,
@@ -463,17 +476,23 @@ pub struct App {
     slide: Option<Slide>,
     /// the colour that is being chosen, as its slides say it
     pub tint: [f32; 3],
-    /// a screen or a sheet comes up: 0 to 1
-    pub show: f32,
-    pub rise: f32,
+    pub motion: Motion,
     /// memory of Interust, free memory of the phone, in MB; requests stopped on this page
     pub mem: (u64, u64, u64),
     /// what the first of these consists of
     pub mem_of: Vec<(String, u64)>,
+    /// seconds that the processor worked for Interust, and since when it is open
+    pub cpu: (u64, u64),
     /// Interust is not in front; the web engine was started; which quiet moment it is, and what was the case before
     away: bool,
     woken: bool,
-    quiet: (u64, bool, bool),
+    quiet: (u64, bool, bool, bool),
+    /// a list or a page was open: the window draws with the graphics chip
+    chip: bool,
+    /// it is said when pages behind others may go
+    asides: bool,
+    /// kinds of video without a part of the phone that plays them
+    pub slow: Vec<String>,
     dark: bool,
     /// minutes that the clock here is ahead of the one in London
     pub zone: i64,
@@ -509,14 +528,15 @@ fn file_name(n: &str) -> String {
 impl App {
     pub fn new(dir: PathBuf, private: bool) -> App {
         let mut a = App {
-            dir, private, w: 0.0, h: 0.0, kb: false, tabs: Vec::new(), active: 0, groups: Vec::new(), wash: false, seed: now() as u32 ^ std::process::id().rotate_left(16), next: 1, clock: 0, history: Vec::new(), marks: Vec::new(), sites: Vec::new(), set: Settings::default(), downs: Vec::new(), keys: Keys::default(), news: News::default(), tr: Tongue::default(), lang: String::new(), closed: Vec::new(), hidden: Vec::new(), logos: HashSet::new(),
-            over: Over::None, sheet: Sheet::None, typed: String::new(), rows: Vec::new(), query: String::new(), lines: Vec::new(), find: None, note: None, scroll: 0.0, speed: 0.0, frame: 0.0, most: Cell::new(0.0), touch: None, drag: None, slide: None, tint: [0.0; 3], show: 1.0, rise: 1.0,
-            mem: (0, 0, 0), mem_of: Vec::new(), away: false, woken: false, quiet: (0, false, false), dark: true, zone: 0, version: String::new(), changed: true, dirty: false, out: Vec::new(),
+            dir, private, w: 0.0, h: 0.0, kb: false, tabs: Vec::new(), active: 0, groups: Vec::new(), wash: false, seed: now() as u32 ^ std::process::id().rotate_left(16), next: 1, clock: 0, history: Vec::new(), marks: Vec::new(), sites: Vec::new(), set: Settings::default(), downs: Vec::new(), keys: Keys::default(), news: News::default(), usual: Default::default(), tr: Tongue::default(), lang: String::new(), closed: Vec::new(), hidden: Vec::new(), logos: HashSet::new(),
+            over: Over::None, sheet: Sheet::None, typed: String::new(), rows: Vec::new(), query: String::new(), lines: Vec::new(), find: None, note: None, scroll: 0.0, speed: 0.0, frame: 0.0, most: Cell::new(0.0), touch: None, drag: None, slide: None, tint: [0.0; 3], motion: Motion::default(),
+            mem: (0, 0, 0), mem_of: Vec::new(), cpu: (0, 0), away: false, woken: false, quiet: (0, false, false, true), chip: false, asides: false, slow: Vec::new(), dark: true, zone: 0, version: String::new(), changed: true, dirty: false, out: Vec::new(),
         };
         a.keys.vault = Vault::new(&a.dir);
         a.history = a.read("history.json");
         a.marks = a.read("bookmarks.json");
         a.set = a.read("settings.json");
+        a.slow = a.read("slow.json");
         a.sites = a.read::<Sites>("home.json").0;
         a.sites.retain(|s| web(&s.url));
         if !private {
@@ -644,11 +664,12 @@ impl App {
         let s = |k: &str| v[k].as_str().unwrap_or("");
         let f = |k: &str| v[k].as_f64().unwrap_or(0.0) as f32;
         let n = |k: &str| v[k].as_u64().unwrap_or(0);
-        let was = (self.over, self.sheet != Sheet::None);
+        let was = self.scene();
         let mut more = json!({});
         match s("c") {
             "start" => {
                 self.zone = v["zone"].as_i64().unwrap_or(0);
+                self.motion.still = v["still"] == true;
                 self.dark = v["dark"] != false;
                 self.version = s("version").into();
                 self.lang = s("lang").into();
@@ -659,6 +680,7 @@ impl App {
                     self.act(json!({"a": "wipe", "say": true}));
                 }
                 self.news_start();
+                self.usual_start();
                 self.night_go();
                 self.logos = v["logos"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
                 self.want_logos();
@@ -678,6 +700,16 @@ impl App {
             "hold" => self.held(),
             "frame" => self.glide(v["t"].as_f64().unwrap_or(0.0)),
             "later" if n("n") == 0 => self.news_later(),
+            "aside" => self.sleep_aside(),
+            // what the phone can only play by computing it: see guard.rs
+            "slow" => {
+                let l: Vec<String> = Vec::deserialize(&v["l"]).unwrap_or_default();
+                if l != self.slow {
+                    self.slow = l;
+                    self.write("slow.json", &self.slow);
+                    self.changed = true;
+                }
+            }
             "later" if self.note.as_ref().is_some_and(|x| x.n == n("n")) => self.note = None,
             "typed" => match self.over {
                 Over::Typing => self.type_(s("t")),
@@ -754,6 +786,8 @@ impl App {
             "tr" => self.on_tr(n("id"), s("url"), s("from"), s("m")),
             "trans" => self.tr_word(v),
             "news" => self.news_word(v),
+            "usual" => self.usual_word(v["own"] == true, s("who")),
+            "shared" => self.shared(s("t")),
             "owner" => self.key_owner(v["ok"] == true, v["none"] == true),
             // may the page go there by itself? `link`: the link that was tapped, if it was one
             "nav" => more["stop"] = json!(!self.may_go(n("id"), s("url"), s("link"))),
@@ -811,27 +845,12 @@ impl App {
             // where a pasted link leads: to a page, or nowhere
             "nofile" => self.say(if v["page"] == true { "This link leads to a page, not to a file" } else { "Nothing could be found there" }, Some(("Open", Act::OpenTab(s("url").into())))),
             // ---- from the phone
-            "visit" if web(s("url")) => {
-                self.closer();
-                let u = s("url").to_string();
-                // an empty tab in front will do
-                if !(self.tab().home && self.tab().url.is_empty()) {
-                    self.fresh();
-                    self.pick(self.tabs.len() - 1);
-                }
-                popups::wanted(self.tab().id, &u);
-                let t = self.front();
-                (t.home, t.url, t.visitor) = (false, u, v["app"] == true);
-            }
-            "search" => {
-                self.closer();
-                self.fresh();
-                self.pick(self.tabs.len() - 1);
-                self.go(s("t"));
-            }
+            "visit" if web(s("url")) => self.visit(s("url"), v["app"] == true),
+            "search" => self.search(s("t")),
             "newtab" => self.tap(Act::New),
             "mem" => {
                 self.mem = (n("own"), n("free"), n("stopped"));
+                self.cpu = (n("cpu"), n("since"));
                 self.mem_of = Vec::deserialize(&v["of"]).unwrap_or_default();
             }
             // nobody has done anything for a while
@@ -875,6 +894,7 @@ impl App {
             }
             "resume" => {
                 self.away = false;
+                self.motion.still = v["still"] == true;
                 self.key_away(false);
                 self.news_back();
                 self.night_go();
@@ -883,27 +903,22 @@ impl App {
             "trim" => self.sleep(1),
             _ => {}
         }
-        if was.0 != self.over && self.over != Over::None {
-            self.show = 0.0;
-        }
-        if !was.1 && self.sheet != Sheet::None {
-            self.rise = 0.0;
-        }
         self.key_tidy();
         self.news_tidy();
         self.arrange();
         self.wake();
         self.calms();
+        self.stage(was);
         let t = self.tab();
         let page = !t.home && self.over == Over::None;
-        more["web"] = json!(if page { t.id } else { 0 });
+        more["web"] = json!(if page { t.id } else { self.page_under() });
         let (top, low) = self.edges();
         (more["top"], more["low"]) = (json!(top), json!(low));
         more["rim"] = json!(self.rims().map(android));
         if let Some((r, hint, text)) = self.field().filter(|_| self.sheet == Sheet::None) {
             more["edit"] = json!({"r": [r.x, r.y, r.w, r.h], "hint": hint, "text": text});
         }
-        more["frame"] = json!(self.drag_rolls() != 0.0 || (self.speed != 0.0 && self.touch.is_none()) || self.show < 1.0 || self.rise < 1.0 || (self.news.drop < 1.0 && self.news_shown()));
+        more["frame"] = json!(self.moves() || self.drag_rolls() != 0.0 || (self.speed != 0.0 && self.touch.is_none()) || self.rolled_out() || (self.news.drop < 1.0 && self.news_shown()) || (self.usual.drop < 1.0 && self.usual_shown()));
         if std::mem::take(&mut self.changed) {
             more["set"] = self.for_android();
         }
@@ -913,8 +928,8 @@ impl App {
     fn for_android(&self) -> Value {
         let (s, t) = (&self.set, self.theme());
         let c = android;
-        json!({"light": t.light, "bg": c(t.bg), "panel": c(t.panel), "text": c(t.text), "muted": c(t.muted), "acc": c(t.acc), "zoom": s.zoom, "limit": s.limit, "wall": s.wall,
-            "parts": s.parts, "cookies": s.cookies, "safe": s.safe, "early": crate::guard::script(s.print, s.scripts, &s.off, self.seed),
+        json!({"light": t.light, "bg": c(t.bg), "panel": c(t.panel), "text": c(t.text), "muted": c(t.muted), "acc": c(t.acc), "zoom": s.zoom, "limit": s.limit, "spare": s.spare, "wall": s.wall,
+            "parts": s.parts, "cookies": s.cookies, "safe": s.safe, "early": crate::guard::script(s.print, s.scripts, &s.off, self.seed, &self.slow),
             "js": if s.ads { PHONE_JS } else { "" }, "off": s.off, "pw": if s.keys { crate::keys::script() } else { String::new() } + "\n" + &self.tr_script()})
     }
     fn seen(&mut self, url: &str, title: &str, new: bool) {
@@ -922,6 +937,24 @@ impl App {
         if !self.private && (new || self.history.last().is_some_and(|h| h.url == url)) {
             self.dirty |= remember(&mut self.history, url, title);
         }
+    }
+    /// A link from outside. `app`: another app sent it, and "back" leads there.
+    pub fn visit(&mut self, u: &str, app: bool) {
+        self.closer();
+        // an empty tab in front will do
+        if !(self.tab().home && self.tab().url.is_empty()) {
+            self.fresh();
+            self.pick(self.tabs.len() - 1);
+        }
+        popups::wanted(self.tab().id, u);
+        let t = self.front();
+        (t.home, t.url, t.visitor) = (false, u.into(), app);
+    }
+    pub fn search(&mut self, t: &str) {
+        self.closer();
+        self.fresh();
+        self.pick(self.tabs.len() - 1);
+        self.go(t);
     }
     /// Nothing lies over the page.
     fn calm(&self) -> bool {
@@ -934,8 +967,9 @@ impl App {
     fn wake(&mut self) {
         self.clock += 1;
         let c = self.clock;
+        let time = now();
         let t = &mut self.tabs[self.active];
-        t.seen = c;
+        (t.seen, t.left) = (c, time);
         if !t.home && !t.awake {
             if web(&t.url) && (self.wash || self.away) {
                 // in a moment, or when somebody looks at it
@@ -948,15 +982,39 @@ impl App {
             }
         }
         self.sleep(AWAKE);
+        let others = self.tabs.iter().enumerate().any(|(i, t)| t.awake && i != self.active);
+        if others && !self.asides {
+            self.asides = true;
+            self.act(json!({"a": "aside", "ms": ASIDE * 1000}));
+        }
+    }
+    /// Pages that lie behind another one go on working as if somebody read them. After a while they go to sleep.
+    fn sleep_aside(&mut self) {
+        self.asides = false; // (`wake` asks again if there are still some)
+        let (front, old) = (self.tab().id, now().saturating_sub(ASIDE - 5));
+        let l: Vec<_> = self.tabs.iter_mut().filter(|t| t.awake && t.id != front && t.left <= old).map(|t| {
+            (t.awake, t.load) = (false, 100);
+            t.id
+        }).collect();
+        for id in l {
+            self.act(json!({"a": "sleep", "id": id}));
+        }
     }
     /// Nothing is read any more, because the home page or another app is in front: soon the pages can go.
     fn calms(&mut self) {
-        self.woken |= self.tabs.iter().any(|t| t.awake);
-        let now = (self.away, self.tab().home);
-        if now == (self.quiet.1, self.quiet.2) {
+        // lists roll, and on a website all moves with the graphics chip: then it has to be there before
+        let list = !matches!(self.over, Over::None | Over::Typing);
+        let awake = self.tabs.iter().any(|t| t.awake);
+        if list && !awake && !self.chip {
+            self.act(json!({"a": "chip"}));
+        }
+        self.chip |= list || awake;
+        self.woken |= self.chip;
+        let now = (self.away, self.tab().home, self.over == Over::None);
+        if now == (self.quiet.1, self.quiet.2, self.quiet.3) {
             return;
         }
-        self.quiet = (self.quiet.0 + 1, now.0, now.1);
+        self.quiet = (self.quiet.0 + 1, now.0, now.1, now.2);
         if self.woken && (now.0 || now.1) {
             // (somebody who only looks something up in another app finds all as it was)
             self.act(json!({"a": "idle", "n": self.quiet.0, "ms": if now.1 { 60_000 } else { 300_000 }}));
@@ -978,10 +1036,13 @@ impl App {
             self.act(json!({"a": "exit", "ids": self.tabs.iter().map(|t| t.id).collect::<Vec<_>>()}));
         } else {
             // the home page and the lists need no graphics chip: that has a lot of memory of its own
-            let soft = home && !self.kb && self.over != Over::Typing && self.tabs.iter().all(|t| !t.awake);
+            let soft = home && !self.kb && self.over == Over::None && self.tabs.iter().all(|t| !t.awake);
             self.act(json!({"a": "lean", "soft": soft}));
+            if soft {
+                self.chip = false;
+            }
             if home && !self.away && !soft {
-                // somebody types; a minute later, then
+                // somebody types or reads a list; a minute later, then
                 self.act(json!({"a": "idle", "n": self.quiet.0, "ms": 60_000}));
             }
         }
@@ -1091,7 +1152,7 @@ impl App {
         let was = self.tab().id;
         self.active = i;
         if self.tab().id != was {
-            self.act(json!({"a": "snap", "id": was}));
+            self.act(json!({"a": "snap", "id": was, "plain": self.motion.plain}));
         }
     }
     pub fn shut(&mut self, id: u64) {
@@ -1175,13 +1236,19 @@ impl App {
                     self.slide = Some(s);
                     self.slides(s, x);
                 }
+                let lit = hit.as_ref().map_or(R::new(0.0, 0.0, 0.0, 0.0), |h| h.0);
                 let hit = hit.map(|h| h.1);
                 // what nobody wants goes to the website below
                 let ours = hit.is_some() || self.tab().home || !self.calm();
                 let rolls = std::mem::take(&mut self.speed) != 0.0; // a tap on a moving list only stops it
                 let head = if self.over == Over::Typing && self.types_low() { y > self.h - BAR } else { y < BAR };
                 let drags = self.over != Over::None && self.sheet == Sheet::None && !head;
-                self.touch = ours.then_some(Touch { act: hit.unwrap_or(Act::Nothing), x, y, drags, off: rolls, last: (y, t), aside: 0.0 });
+                let pulls = self.sheet != Sheet::None;
+                self.touch = ours.then_some(Touch { act: hit.unwrap_or(Act::Nothing), x, y, drags, off: rolls, last: (y, t), aside: 0.0, pulls });
+                (self.motion.lit, self.motion.press, self.motion.gone) = (lit, 0.0, 1.0);
+                if self.motion.still {
+                    self.motion.press = 1.0;
+                }
                 ours
             }
             "move" if self.slide.is_some() => {
@@ -1207,9 +1274,15 @@ impl App {
                 }
                 if p.aside != 0.0 {
                     p.aside = if dx == 0.0 { 0.01 } else { dx };
+                } else if p.off && p.pulls {
+                    let (by, dt) = (y - p.last.0, (t - p.last.1).max(1.0) as f32);
+                    self.speed = if dt > 60.0 { 0.0 } else { self.speed * 0.4 + by / dt * 0.6 };
+                    p.last = (y, t);
+                    let far = y - p.y - SLOP;
+                    self.pulled(far, 0.0, false);
                 } else if p.off && p.drags {
                     let (dy, dt) = (p.last.0 - y, (t - p.last.1).max(1.0) as f32);
-                    self.scroll = (self.scroll + dy).clamp(0.0, most);
+                    self.scroll = beyond(self.scroll, dy, most);
                     // a finger that rests gives no swing, and one odd report does not decide
                     self.speed = if dt > 60.0 { 0.0 } else { self.speed * 0.4 + dy / dt * 0.6 };
                     p.last = (y, t);
@@ -1218,7 +1291,12 @@ impl App {
             }
             "up" => {
                 let Some(p) = self.touch.take() else { return false };
-                if p.aside != 0.0 {
+                if p.off && p.pulls {
+                    let speed = std::mem::take(&mut self.speed);
+                    if self.pulled(y - p.y - SLOP, if t - p.last.1 > 60.0 { 0.0 } else { speed }, true) {
+                        self.tap(Act::Close);
+                    }
+                } else if p.aside != 0.0 {
                     self.speed = 0.0;
                     self.aside(p.act, p.aside);
                 } else if !p.off {
@@ -1234,6 +1312,7 @@ impl App {
             }
             _ => {
                 self.speed = 0.0;
+                self.motion.held = false;
                 self.touch.take().is_some()
             }
         }
@@ -1244,12 +1323,14 @@ impl App {
     }
     /// How far this tab is pushed aside.
     pub fn pushed(&self, id: u64) -> f32 {
-        self.touch.as_ref().filter(|t| t.act == Act::Tab(id)).map_or(0.0, |t| t.aside)
+        let back = if self.motion.swing.0 == id { self.motion.swing.1 } else { 0.0 };
+        self.touch.as_ref().filter(|t| t.act == Act::Tab(id)).map_or(back, |t| t.aside)
     }
     /// Something was pushed to the side: a tab goes, on the address bar the next one comes.
     fn aside(&mut self, a: Act, dx: f32) {
         match a {
             Act::Tab(id) if dx.abs() > 80.0 => self.tap(Act::Shut(id)),
+            Act::Tab(id) => self.motion.swing = (id, dx),
             Act::Address if dx.abs() > 60.0 => {
                 let to = if dx < 0.0 { self.active + 1 } else { self.active.wrapping_sub(1) };
                 if to < self.tabs.len() {
@@ -1289,45 +1370,64 @@ impl App {
     /// The list goes on by itself and comes to rest; screens come up.
     fn glide(&mut self, t: f64) {
         let dt = if self.frame == 0.0 { 8.0 } else { (t - self.frame).clamp(0.0, 50.0) } as f32;
-        self.show = (self.show + dt / 170.0).min(1.0);
-        self.rise = (self.rise + dt / 190.0).min(1.0);
-        let falls = self.news.drop < 1.0 && self.news_shown();
-        if falls {
-            self.news.drop = (self.news.drop + dt / 320.0).min(1.0);
+        self.move_on(dt);
+        let mut falls = false;
+        let (news, usual) = (self.news_shown(), self.usual_shown());
+        for (drop, shown) in [(&mut self.news.drop, news), (&mut self.usual.drop, usual)] {
+            if shown && *drop < 1.0 {
+                *drop = (*drop + dt / 320.0).min(1.0);
+                falls = true;
+            }
         }
         let rolls = self.drag_rolls();
-        self.scroll = (self.scroll + rolls * dt).clamp(0.0, self.most.get());
-        self.frame = if rolls != 0.0 || falls || self.show < 1.0 || self.rise < 1.0 || self.speed != 0.0 { t } else { 0.0 };
-        if self.touch.is_some() || self.speed == 0.0 {
-            return;
+        if rolls != 0.0 {
+            self.scroll = (self.scroll + rolls * dt).clamp(0.0, self.most.get());
         }
-        let to = self.scroll + self.speed * dt;
-        self.scroll = to.clamp(0.0, self.most.get());
-        self.speed *= (-dt / 325.0).exp();
-        if self.speed.abs() < 0.03 || to != self.scroll {
-            self.speed = 0.0;
+        if self.touch.is_none() {
+            self.scroll += self.speed * dt;
+            let most = self.most.get();
+            let out = if self.scroll < 0.0 { self.scroll } else { (self.scroll - most).max(0.0) };
+            // it slows down; beyond its end much faster, and comes back from there
+            self.speed *= (-dt / if out != 0.0 { 28.0 } else { 325.0 }).exp();
+            if self.speed.abs() < 0.03 || (out != 0.0 && self.motion.still) {
+                self.speed = 0.0;
+            }
+            if out != 0.0 && (self.speed == 0.0 || self.speed * out < 0.0 || out.abs() > 60.0) {
+                self.speed = 0.0;
+                let left = if self.motion.still { 0.0 } else { out * (-dt / 75.0).exp() };
+                self.scroll -= out - if left.abs() < 0.4 { 0.0 } else { left };
+            }
         }
+        self.frame = if rolls != 0.0 || falls || self.moves() || self.rolled_out() || self.speed != 0.0 { t } else { 0.0 };
+    }
+    /// The list is beyond its end, and nobody holds it there.
+    fn rolled_out(&self) -> bool {
+        self.touch.is_none() && self.over != Over::None && (self.scroll < 0.0 || self.scroll > self.most.get())
     }
     /// The list may be able to go less far now.
     pub fn settle(&mut self) {
         self.view();
-        self.scroll = self.scroll.min(self.most.get());
+        self.scroll = self.scroll.clamp(0.0, self.most.get());
     }
 
     pub fn tap(&mut self, a: Act) {
         let id = self.tab().id;
+        if matches!(a, Act::Set(_) | Act::Shield) {
+            let was = self.motion.knobs.borrow().iter().find(|k| k.0 == a).cloned();
+            (self.motion.flip, self.motion.turn) = (was, 0.0);
+        }
         // what is chosen in a sheet ends it
         let sheet = std::mem::replace(&mut self.sheet, Sheet::None);
         match a {
             Act::Nothing => self.sheet = sheet,
             Act::Address => self.start_typing(),
             Act::Home => {
-                self.act(json!({"a": "snap", "id": id}));
+                self.act(json!({"a": "snap", "id": id, "plain": self.motion.plain}));
                 self.front().home = true;
                 self.closer();
             }
             Act::Tabs => {
-                self.act(json!({"a": "snap", "id": id}));
+                self.act(json!({"a": "snap", "id": id, "plain": self.motion.plain}));
                 self.find = None;
                 self.over = Over::Tabs;
                 self.scroll = 0.0;
@@ -1506,6 +1606,7 @@ impl App {
             }
             Act::KeyMenu(s, u) => self.sheet = Sheet::Key(s, u),
             a @ (Act::NewsGo | Act::NewsLater | Act::NewsStop | Act::NewsRead | Act::NewsLook) => self.news_tap(a),
+            a @ (Act::UsualYes | Act::UsualNo) => self.usual_tap(a),
             a @ (Act::Translate | Act::TranslateNo) => self.tr_tap(a),
             a @ (Act::KeyFill(_) | Act::KeyOffer | Act::KeySave | Act::KeyNever | Act::KeyNo | Act::KeyShow(..) | Act::KeyCopy(..) | Act::KeyUser(..) | Act::KeyDrop(..) | Act::KeyAsk(_) | Act::KeyImport(_) | Act::KeyTrash) => self.key_tap(a),
             Act::DownMenu(d) => self.sheet = Sheet::Down(d),
@@ -1689,6 +1790,7 @@ impl App {
             Set::Desktop => x.desktop = !x.desktop,
             Set::Soft => x.soft = !x.soft,
             Set::Parts => x.parts = !x.parts,
+            Set::Spare => x.spare = !x.spare,
             Set::Print => x.print = !x.print,
             Set::Clean => x.forget = !x.forget,
             Set::Safe => x.safe = !x.safe,
@@ -1697,7 +1799,7 @@ impl App {
                 self.act(json!({"a": "nowall"}));
             }
             Set::Wall => return self.act(json!({"a": "pickwall"})),
-            Set::Default => return self.act(json!({"a": "default"})),
+            Set::Default => return self.usual_tap(Act::UsualYes),
             Set::Updates => x.updates = !x.updates,
             Set::NewsLook => return self.news_tap(Act::NewsLook),
             Set::Tongue | Set::TongueHow | Set::TongueKey => return self.tr_set_tap(s),
@@ -1937,7 +2039,7 @@ impl App {
                     l.push(Line::Head(h.into()));
                     l.extend(s.iter().map(|s| Line::Set(*s)));
                 };
-                put("General", &[Set::Engine, Set::Suggest, Set::KeysOpen, Set::Default]);
+                put("General", &[Set::Engine, Set::Suggest, Set::KeysOpen, Set::Default, Set::Spare]);
                 put("Layout", &[Set::Layout]);
                 let mut look = vec![Set::Theme];
                 look.extend(if self.set.theme == 3 { vec![Set::Ready, Set::OwnGround, Set::OwnText, Set::OwnMain] } else { vec![Set::Accent] });
@@ -1980,7 +2082,7 @@ impl App {
         format!("{}:{:02}", m / 60, m % 60)
     }
     pub fn draw(&self) -> Vec<u8> {
-        self.view().0.done()
+        crate::look::paint(self)
     }
     pub fn view(&self) -> (Pen, Vec<(R, Act)>) {
         crate::look::view(self)

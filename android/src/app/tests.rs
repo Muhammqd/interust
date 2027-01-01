@@ -11,6 +11,26 @@ impl T {
         t.e(json!({"c": "size", "w": 384.0, "h": 780.0}));
         t
     }
+    /// As if this was tapped, wherever it is.
+    fn deed(&mut self, a: Act) -> Value {
+        let was = self.0.scene();
+        self.0.tap(a);
+        self.0.stage(was);
+        self.e(json!({"c": "x"}))
+    }
+    /// Time goes by until nothing moves any more; it may not take long.
+    fn rest(&mut self) -> Value {
+        let mut ms = self.0.frame + 16.0;
+        for _ in 0..400 {
+            let r = self.e(json!({"c": "frame", "t": ms}));
+            sound(&self.0.draw());
+            if r["frame"] != true {
+                return r;
+            }
+            ms += 16.0;
+        }
+        panic!("it never rests: {:?} {:?}", self.0.over, self.0.sheet);
+    }
     /// Closed and opened again.
     fn again(mut self) -> T {
         self.e(json!({"c": "pause"}));
@@ -39,7 +59,7 @@ impl T {
         self.e(json!({"c": "touch", "k": "up", "x": x, "y": y, "t": 50}))
     }
     fn acts(v: &Value) -> Vec<String> {
-        v["acts"].as_array().unwrap().iter().filter(|a| !["snap", "later", "logo", "mem", "idle"].contains(&a["a"].as_str().unwrap())).map(|a| format!("{} {}", a["a"].as_str().unwrap(), a["url"].as_str().unwrap_or(&a["id"].to_string()))).collect()
+        v["acts"].as_array().unwrap().iter().filter(|a| !["snap", "later", "logo", "mem", "idle", "aside", "chip"].contains(&a["a"].as_str().unwrap())).map(|a| format!("{} {}", a["a"].as_str().unwrap(), a["url"].as_str().unwrap_or(&a["id"].to_string()))).collect()
     }
     /// What Android would say while a page opens.
     fn page(&mut self, url: &str, title: &str) {
@@ -136,7 +156,9 @@ fn going_back() {
     t.e(json!({"c": "url", "id": 1, "url": "https://www.wikipedia.org/", "back": false, "fwd": true}));
     // the home page lies in front of the page
     let r = t.tap(Act::Home);
-    assert!(r["web"] == 0 && T::acts(&r).is_empty());
+    // (the page is seen until the home page has come up over it)
+    assert!(r["web"] == 1 && r["frame"] == true && T::acts(&r).is_empty());
+    assert_eq!(t.rest()["web"], 0);
     assert_eq!(t.e(json!({"c": "back"}))["web"], 1);
     // a link in a new tab, and back from there
     t.e(json!({"c": "link", "url": "https://a.org/"}));
@@ -445,6 +467,14 @@ fn lists_roll() {
     t.0.scroll = 5.0;
     t.0.speed = -3.0;
     t.e(json!({"c": "frame", "t": ms + 8.0}));
+    // (it gives way a bit, and comes back)
+    assert!((-30.0..0.0).contains(&t.0.scroll));
+    t.rest();
+    assert_eq!((t.0.scroll, t.0.speed), (0.0, 0.0));
+    // without animations it just stops
+    t.0.motion.still = true;
+    (t.0.scroll, t.0.speed) = (5.0, -3.0);
+    t.rest();
     assert_eq!((t.0.scroll, t.0.speed), (0.0, 0.0));
 }
 
@@ -481,7 +511,13 @@ fn every_size_and_every_odd_event() {
             _ => json!({"c": "load", "id": id, "p": r(200), "url": 5}),
         };
         let a = t.0.event(&v);
-        t.0.draw();
+        sound(&t.0.draw());
+        if i % 40 == 0 {
+            t.e(json!({"c": "touch", "k": "cancel", "x": px, "y": py, "t": ms}));
+            t.rest();
+            let m = &t.0.motion;
+            assert!(m.under.is_empty() && m.above.is_empty() && m.sheet.is_empty() && t.0.draw().len() < 60_000, "nothing is kept");
+        }
         assert!(t.0.active < t.0.tabs.len());
         assert!(t.0.tabs.iter().filter(|t| t.awake).count() <= AWAKE + 1);
         // only websites are ever opened
@@ -503,6 +539,40 @@ fn said(t: &mut T, url: &str, m: &str) -> Value {
 }
 fn scripts(v: &Value) -> Vec<String> {
     v["acts"].as_array().unwrap().iter().filter(|a| a["a"] == "run").map(|a| a["js"].as_str().unwrap().to_string()).collect()
+}
+/// Reads what was painted like Paper.java: all is whole, and what is opened is closed again.
+fn sound(b: &[u8]) {
+    let (mut i, mut open) = (0, 0i32);
+    let text = |i: &mut usize| *i += 2 + u16::from_le_bytes([b[*i], b[*i + 1]]) as usize;
+    while i < b.len() {
+        let op = b[i];
+        i += 1;
+        match op {
+            1 => i += 24,
+            2 => i += 28,
+            3 => { i += 25; text(&mut i) }
+            4 => { i += 20; for _ in 0..2 { i += 4; text(&mut i) } }
+            5 => {
+                i += 20;
+                let n = u16::from_le_bytes([b[i], b[i + 1]]);
+                i += 2;
+                for _ in 0..n {
+                    i += 1 + match b[i] { b'M' | b'L' => 8, b'C' => 24, _ => 0 };
+                }
+            }
+            6 => i += 16 + 4 + 32,
+            7 => { i += 16; open += 1 }
+            8 => open -= 1,
+            9 => { i += 24; text(&mut i) }
+            11 => { i += 24; text(&mut i) }
+            12 => { i += 8; open += 1 }
+            13 => { i += 12; open += 1 }
+            14 => { i += 4; open += 1 }
+            _ => panic!("op {op}"),
+        }
+        assert!(open >= 0);
+    }
+    assert!(i == b.len() && open == 0, "{i} {} {open}", b.len());
 }
 fn has(v: &Value, a: &str) -> bool {
     v["acts"].as_array().unwrap().iter().any(|x| x["a"] == a)
@@ -1650,4 +1720,213 @@ fn own_colours_can_always_be_read() {
         }
     }
     assert!(from_code("#7c5cff") == Some((0x7c, 0x5c, 0xff)) && from_code("fff") == Some((255, 255, 255)) && from_code("7c5cf").is_none() && from_code("#12345g").is_none() && from_code("+12345").is_none());
+}
+
+#[test]
+fn asks_to_be_the_default_browser() {
+    let usual = |own: bool, who: &str| json!({"c": "usual", "own": own, "who": who});
+    let mut t = T::new("usual");
+    assert!(!t.0.usual_shown(), "Android has said nothing yet");
+    t.e(usual(true, ""));
+    assert!(!t.0.usual_shown() && t.0.usual_say().contains("open in Interust"));
+    assert_eq!(t.e(usual(false, "Chrome"))["frame"], true);
+    assert!(t.0.usual_shown() && t.0.usual_say().contains("Chrome"));
+    // yes: Android asks, and the banner is gone meanwhile
+    assert!(has(&t.tap(Act::UsualYes), "default") && !t.0.usual_shown());
+    t.e(usual(true, ""));
+    assert!(t.0.note.as_ref().unwrap().text.contains("now open in Interust") && !t.0.usual_shown());
+    // taken away again: it asks; "Not now" holds for two weeks and over a new start
+    t.e(usual(false, "Chrome"));
+    t.tap(Act::UsualNo);
+    assert!(!t.0.usual_shown());
+    let mut t = t.again();
+    t.e(json!({"c": "start"}));
+    t.e(usual(false, "Chrome"));
+    assert!(!t.0.usual_shown());
+    let later = |t: &mut T| {
+        let p = t.1.join("usual.json");
+        let mut k: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        k["until"] = json!(now() - 5);
+        fs::write(&p, k.to_string()).unwrap();
+        t.0.usual_start();
+    };
+    later(&mut t);
+    assert!(t.0.usual_shown());
+    // yes, but then no in the question of Android: that is the second no, so never again
+    t.tap(Act::UsualYes);
+    t.e(usual(false, "Chrome"));
+    later(&mut t);
+    assert!(!t.0.usual_shown() && t.0.note.is_none());
+    // the settings always work, and count as no "no"
+    t.0.tap(Act::Set(Set::Default));
+    assert!(has(&t.e(json!({"c": "x"})), "default"));
+    // only on the home page, and a new version goes first
+    let mut t = T::new("usual2");
+    t.e(usual(false, ""));
+    t.tap(Act::Site(0));
+    assert!(!t.0.usual_shown());
+    t.0.tap(Act::Home);
+    assert!(t.0.usual_shown());
+    t.0.version = "0.4.0".into();
+    t.0.news.base = "https://x.org".into();
+    t.0.news_opened();
+    t.e(word("99.0.0", "- x"));
+    assert!(t.0.news_shown() && !t.0.usual_shown());
+    // incognito never asks
+    let mut p = T(App::new(t.1.clone(), true), t.1.clone());
+    p.e(json!({"c": "start"}));
+    p.e(usual(false, "Chrome"));
+    assert!(!p.0.usual_shown());
+    std::mem::forget(p);
+}
+
+#[test]
+fn takes_what_other_apps_share() {
+    let open = |text: &str| {
+        let mut t = T::new("share");
+        let r = t.e(json!({"c": "shared", "t": text}));
+        assert_eq!(has(&r, "open"), !t.0.tab().home, "{text:.30} {r}");
+        let x = t.0.tab();
+        (x.url.clone(), x.home)
+    };
+    for (text, url) in [
+        ("https://a.org/x", "https://a.org/x"),
+        ("Look at this: https://a.org/x?y=1&z=2.", "https://a.org/x?y=1&z=2"),
+        ("A title\nHTTPS://a.org/B", "HTTPS://a.org/B"),
+        ("(see http://a.org/x)", "http://a.org/x"),
+        ("https://en.wikipedia.org/wiki/Rust_(fungus)", "https://en.wikipedia.org/wiki/Rust_(fungus)"),
+        ("\u{201c}https://a.org\u{201d}", "https://a.org"),
+        ("\u{645}\u{631}\u{62d}\u{628}\u{627} https://a.org/\u{645}", "https://a.org/\u{645}"),
+    ] {
+        assert_eq!(open(text), (url.into(), false), "{text}");
+    }
+    for text in ["rust fungus", "intent://x#Intent;end", "  \u{130}stanbul  https:// x", &"word ".repeat(2000)] {
+        let (u, _) = open(text);
+        assert!(u.starts_with("https://") && u.contains("q="), "{text:.30} {u:.90}");
+        assert!(u.len() < 2500);
+    }
+    assert!(open("  \n ").1, "nothing: the home page stays");
+}
+
+#[test]
+fn other_apps_find_the_browser() {
+    let m: String = include_str!("../../AndroidManifest.xml").split_whitespace().collect::<Vec<_>>().join(" ");
+    let l: Vec<_> = m.split("<intent-filter").skip(1).map(|x| x.split("</intent-filter>").next().unwrap()).collect();
+    // what Android demands of a browser: every address of http and https, and no host, path or kind named
+    assert!(l.iter().any(|f| f.contains("action.VIEW") && f.contains("category.BROWSABLE") && f.contains("category.DEFAULT") && f.contains("\"http\"") && f.contains("\"https\"") && !f.contains("host") && !f.contains("mimeType")));
+    assert!(l.iter().any(|f| f.contains("action.SEND") && f.contains("text/plain")));
+}
+
+#[test]
+fn screens_and_sheets_come_and_go() {
+    let mut t = T::new("moves");
+    t.rest();
+    // a sheet comes up, and is pulled down again
+    t.tap(Act::Menu);
+    assert!(t.0.motion.rise < 1.0);
+    t.rest();
+    let touch = |t: &mut T, k: &str, y: f32, ms: f64| t.e(json!({"c": "touch", "k": k, "x": 190.0, "y": y, "t": ms}));
+    touch(&mut t, "down", 600.0, 0.0);
+    touch(&mut t, "move", 630.0, 100.0);
+    assert!((15.0..25.0).contains(&t.0.motion.pull));
+    touch(&mut t, "up", 630.0, 400.0);
+    t.rest();
+    assert!(t.0.sheet == Sheet::Menu && t.0.motion.pull == 0.0, "not far enough: it goes back");
+    touch(&mut t, "down", 600.0, 1000.0);
+    touch(&mut t, "move", 680.0, 1100.0);
+    touch(&mut t, "move", 750.0, 1200.0);
+    let r = touch(&mut t, "up", 750.0, 1400.0);
+    assert!(t.0.sheet == Sheet::None && r["frame"] == true && !t.0.motion.sheet.is_empty());
+    t.rest();
+    // quick and short is enough, too
+    t.tap(Act::Menu);
+    t.rest();
+    touch(&mut t, "down", 600.0, 2000.0);
+    touch(&mut t, "move", 620.0, 2010.0);
+    touch(&mut t, "move", 640.0, 2020.0);
+    touch(&mut t, "up", 640.0, 2022.0);
+    assert!(t.0.sheet == Sheet::None);
+    // over a website: it is seen until the list has come, and at once when the list goes
+    t.tap(Act::Site(1));
+    t.page("https://www.wikipedia.org/", "W");
+    t.rest();
+    assert_eq!(t.deed(Act::Go(Over::Settings))["web"], 1);
+    assert_eq!(t.rest()["web"], 0);
+    let r = t.e(json!({"c": "back"}));
+    assert!(r["web"] == 1 && r["frame"] == true);
+    t.rest();
+    // a switch turns
+    t.deed(Act::Go(Over::Settings));
+    t.rest();
+    t.tap(Act::Set(Set::Suggest));
+    assert!(t.0.motion.flip == Some((Act::Set(Set::Suggest), true)) && !t.0.set.suggest);
+    t.rest();
+    // the others move up when a tab is closed
+    t.deed(Act::Close);
+    t.tap(Act::Tabs);
+    t.deed(Act::New);
+    t.deed(Act::New);
+    t.e(json!({"c": "x"}));
+    t.deed(Act::Tabs);
+    t.rest();
+    let id = t.0.tabs[0].id;
+    t.tap(Act::Shut(id));
+    assert!(t.0.motion.slip < 1.0 && t.0.motion.cards.len() == 3);
+    t.rest();
+    // the picture of a page is copied from the screen only when nothing lies over it there
+    let plain = |r: &Value| r["acts"].as_array().unwrap().iter().find(|a| a["a"] == "snap").map(|a| a["plain"] == true);
+    t.deed(Act::Close);
+    t.deed(Act::Site(2));
+    t.rest();
+    assert_eq!(plain(&t.deed(Act::Tabs)), Some(true));
+    t.deed(Act::Close);
+    t.rest();
+    t.deed(Act::Menu);
+    t.rest();
+    assert_eq!(plain(&t.deed(Act::New)), Some(false));
+    // a phone that is set to do without all that
+    t.0.motion.still = true;
+    for a in [Act::Close, Act::Menu, Act::Go(Over::Settings), Act::Set(Set::Suggest), Act::Close] {
+        assert_eq!(t.deed(a.clone())["frame"], false, "{a:?}");
+    }
+}
+
+#[test]
+fn a_page_behind_another_goes_to_sleep() {
+    let mut t = T::new("aside");
+    t.tap(Act::Site(0));
+    let r = t.e(json!({"c": "link", "url": "https://a.org/"}));
+    let _ = r;
+    t.0.open_tab("https://a.org/");
+    let r = t.e(json!({"c": "x"}));
+    assert!(has(&r, "aside") && !has(&t.e(json!({"c": "x"})), "aside"));
+    assert!(!has(&t.e(json!({"c": "aside"})), "sleep"), "it was read a moment ago");
+    let old = t.0.tabs[0].id;
+    t.0.tabs[0].left -= ASIDE + 1;
+    let r = t.e(json!({"c": "aside"}));
+    assert!(has(&r, "sleep") && !t.0.tabs[0].awake && t.0.tab().awake, "{r} {old}");
+    // the lists are drawn with the graphics chip; the home page gives it back
+    let mut t = T::new("chip");
+    assert!(!has(&t.tap(Act::Menu), "chip"));
+    t.0.tap(Act::Go(Over::Settings));
+    let r = t.e(json!({"c": "x"}));
+    assert!(has(&r, "chip") && !has(&t.e(json!({"c": "x"})), "chip"));
+    let r = t.e(json!({"c": "back"}));
+    let n = r["acts"].as_array().unwrap().iter().find(|a| a["a"] == "idle").unwrap()["n"].clone();
+    let r = t.e(json!({"c": "idle", "n": n}));
+    assert!(r["acts"].as_array().unwrap().iter().any(|a| a["a"] == "lean" && a["soft"] == true), "{r}");
+    t.0.tap(Act::Tabs);
+    assert!(has(&t.e(json!({"c": "x"})), "chip"));
+}
+
+#[test]
+fn asks_for_videos_that_the_phone_plays_itself() {
+    let mut t = T::new("slow");
+    let r = t.e(json!({"c": "slow", "l": ["av01"]}));
+    assert!(r["set"]["early"].as_str().unwrap().contains(r#"["av01"]"#));
+    assert!(t.e(json!({"c": "slow", "l": ["av01"]}))["set"].is_null(), "nothing new");
+    let mut t = t.again();
+    assert!(t.e(json!({"c": "start"}))["set"]["early"].as_str().unwrap().contains("av01"), "known from the first page on");
+    let r = t.e(json!({"c": "slow", "l": []}));
+    assert!(!r["set"]["early"].as_str().unwrap().contains("isTypeSupported"));
 }

@@ -1,3 +1,13 @@
+0.8.0
+- Less battery: websites send videos that your phone plays by itself, and pages that nobody sees stop working.
+- Smoother: screens, menus, tabs and switches glide. Pull a menu down to close it.
+- New: Save battery in the settings, and how long the processor worked in the memory list.
+
+0.7.1
+- New: links in other apps can open in Interust. It asks you once, and one tap makes it the default browser.
+- New: Interust is in the Share list of other apps, for links and for text.
+- The settings show which browser opens links now.
+
 0.7.0
 - Much less memory: the home page, the settings and the tab screen no longer use the graphics chip. Only websites do.
 - New: choose the folder for downloads.

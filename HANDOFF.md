@@ -598,3 +598,21 @@ His report: Interust-Setup.exe (9.6 MB) from GitHub was complete in the folder, 
 - `window.close()`: `page_over` closes the tab only if a page opened it, and goes back to that page. `Tab.tied`: the two pages need each other, so neither is put to sleep (at most 30 minutes after the last use).
 - Not in it: windows that are opened empty (about:blank) and get their address later are still refused, as before. "Open" in the note about a blocked popup opens it without the connection.
 - Tests: g1.py (stand-in engine), gsi.js (the steps of Google's sign-in in a real Chromium with page.js, and the old way for comparison). NOT tested: a real WebView2 and a real Google account.
+
+## Interust for Android 0.7.1
+- "When I press on any link I don't get my browser as an option": since Android 12 a tapped link goes straight to the default browser, without a list. The manifest was right already; what was missing was an easy way to become the default (the setting only opened Android's list of default apps).
+- `usual.rs`: a banner on the home page asks once more or less ("Not now": again after 14 days, twice at most; never in incognito, never together with the banner of a new version). Yes, and the setting: `Main.usual()` asks Android for the role BROWSER (by reflection, since the android.jar here is old). Android answers at once after two times no, so an answer within 600 ms leads to the list of default apps. Android 8 and 9: always the list.
+- `tellUsual()` says at every resume who opens links now; the settings show it.
+- Share (ACTION_SEND, text/plain): `App::shared` opens the first link in the text or searches for it. A VIEW filter with a kind (text/html, ...) is new, too.
+- Tests: Usual.java (stand-in phone), unit tests. NOT tested: the real question of Android, a real Samsung phone.
+
+## Interust for Android 0.8.0
+The user's phone showed 1 h 8 min of processor time in 1 h 3 min with the screen on. That number counts all of the app, the websites with it. What could be found here, without a real phone:
+- Videos: the web engine says yes to AV1 and VP9 even if the phone has no part that plays them; then the processor computes every picture. `Video.java` asks Android which kinds have such a part, `video.js` (in the early script) answers no for the others. Known after the first page, kept in slow.json.
+- Pages behind another one go to sleep after 15 minutes (`aside`), all pages stand still 20 s after Interust is left (`halt`, pauseTimers), both not while something plays. `halted` is static: the web engine keeps that for the whole program.
+- `Paper.look()` paints only if the list of Rust differs from the last one. Whoever changes a picture under the same name calls `paper.invalidate()` itself.
+- Pictures of tabs come from the screen (PixelCopy) instead of painting the page anew; only if nothing lies over it (`motion.plain`).
+- "Save battery": 60 pictures a second on websites. The memory list shows the processor time of the main program (not that of the websites): ask for it if the battery is still a topic.
+Movement: `motion.rs`. `App::event` takes a `scene` before and a `stage` after; what goes is painted from `motion.last` for a moment. Everything comes to rest (the tests check that after odd events, too). New commands of the pen: 13 grow (not without the graphics chip), 14 faint (no layer). Phones without animations (ANIMATOR_DURATION_SCALE 0) get none.
+The window gets the graphics chip already for lists (`chip`), behind a cover that shows the same picture and fades; a minute on the home page gives it back.
+Tests: Move.java, /tmp/vt/video.js, unit tests. NOT tested: a real phone, how much battery it saves.
